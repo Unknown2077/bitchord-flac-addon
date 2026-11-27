@@ -1,0 +1,6 @@
+{
+  "name": "flac-unknown2077",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-24",
+  "workers_dev": true
+}
