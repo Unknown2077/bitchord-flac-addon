@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import worker, {
   cachedSwr,
+  cleanKuwoArtist,
+  cleanKuwoTitle,
   cleanSearchQuery,
   cleanTrackTitle,
   createAlignedHealingStream,
@@ -24,6 +26,7 @@ import worker, {
   openFirstSegment,
   parseContentRangeHeader,
   parseFlacHeader,
+  parseKuwoJson,
   parseQualityMode,
   parseRangeHeader,
   probeMedia,
@@ -384,11 +387,11 @@ test("validation, secret prefix, path traversal, empty relevance, and 3h Archive
   assert.equal(await headMan.text(), "");
 });
 
-test("v1.0.0 manifest ETag 304, unknown stream 404, and FLAC-first source ranking", async () => {
+test("v1.1.0 manifest ETag 304, unknown stream 404, and FLAC-first source ranking", async () => {
   resetSourceMetrics();
   const manRes = await worker.fetch(new Request("https://example.workers.dev/manifest.json"));
   const etag = manRes.headers.get("etag");
-  assert.equal(etag, '"v1.0.0"');
+  assert.equal(etag, '"v1.1.0"');
   const manJson = await manRes.json();
   assert.equal(manJson.name, "Lossless FLAC");
   const notMod = await worker.fetch(
@@ -401,10 +404,11 @@ test("v1.0.0 manifest ETag 304, unknown stream 404, and FLAC-first source rankin
   const unknownRes = await worker.fetch(new Request("https://example.workers.dev/stream/nonexistent-id"));
   assert.equal(unknownRes.status, 404);
 
-  // Source ranking prioritizes reliable direct FLAC sources: ia < mono < gd < pm
+  // Source ranking prioritizes unthrottled direct FLAC CDNs: gd < kw < ia < mono < pm
+  assert.ok(getSourceScore("gd") < getSourceScore("kw"));
+  assert.ok(getSourceScore("kw") < getSourceScore("ia"));
   assert.ok(getSourceScore("ia") < getSourceScore("mono"));
-  assert.ok(getSourceScore("mono") < getSourceScore("gd"));
-  assert.ok(getSourceScore("gd") < getSourceScore("pm"));
+  assert.ok(getSourceScore("mono") < getSourceScore("pm"));
 });
 
 test("cachedSwr, rankAndFilterTracks with Archive fb, slow-trickle rotation, and hung-206 rotation", async () => {
@@ -417,8 +421,8 @@ test("cachedSwr, rankAndFilterTracks with Archive fb, slow-trickle rotation, and
     ],
     { q: "beethoven moonlight sonata", title: "Moonlight Sonata", artist: "Beethoven" },
   );
-  assert.equal(decodeId(ranked[0].id).s, "ia");
-  assert.deepEqual(decodeId(ranked[0].id).fb.map((f) => f.s), ["gd"]);
+  assert.equal(decodeId(ranked[0].id).s, "gd");
+  assert.deepEqual(decodeId(ranked[0].id).fb.map((f) => f.s), ["ia"]);
 
   // SWR stale hit + background refresh
   let clock = 1_000_000;
@@ -937,8 +941,8 @@ test("E2E worker.fetch for OPTIONS, POST 405, /benchmark, /play/pm (HTML guard +
   const bench = await worker.fetch(new Request("https://example.workers.dev/benchmark"));
   assert.equal(bench.status, 200);
   const benchJson = await bench.json();
-  assert.equal(benchJson.version, "1.0.0");
-  assert.equal(benchJson.ranking.length, 4);
+  assert.equal(benchJson.version, "1.1.0");
+  assert.equal(benchJson.ranking.length, 5);
 
   const origFetch = globalThis.fetch;
   try {
@@ -1317,19 +1321,20 @@ test("SSRF redirect guard, ID3v2 follow-up probe, upstream 416, strict FLAC-only
     assert.ok(tr.id.length <= 2048, `Generated ID exceeded 2048 chars: ${tr.id.length}`);
   }
 
-  // All 4 sources (ia + 3 fallbacks: mono, gd, pm) fit in fb chain
-  const fourSrc = rankAndFilterTracks(
+  // All 5 sources (gd + 4 fallbacks: kw, ia, mono, pm) fit in fb chain
+  const fiveSrc = rankAndFilterTracks(
     [
       { id: encodeId({ s: "gd", i: "g1" }), title: "Symphony No 5", artist: "Beethoven, Orchestra", duration: 338, format: "flac", _source: "gd", _tier: 1, _kbps: 946 },
+      { id: encodeId({ s: "kw", i: "k1", d: 338 }), title: "Symphony No 5", artist: "Beethoven", duration: 338, format: "flac", _source: "kw", _tier: 2, _kbps: 950 },
       { id: encodeId({ s: "ia", i: "ia1", f: "s5.flac", d: 338 }), title: "Symphony No 5", artist: "Beethoven", duration: 338, format: "flac", _source: "ia", _tier: 2, _kbps: 900 },
       { id: encodeId({ s: "mono", i: "m1", d: 338 }), title: "Symphony No 5", artist: "Beethoven", duration: 338, format: "flac", _source: "mono", _tier: 2, _kbps: 950 },
       { id: encodeId({ s: "pm", i: "p1", d: 338 }), title: "Symphony No 5", artist: "Beethoven", duration: 338, format: "flac", _source: "pm", _tier: 1, _kbps: 950 },
     ],
     { q: "beethoven symphony no 5", title: "Symphony No 5", artist: "Beethoven" },
   );
-  // Featured artist ties exact artist so top-ranked ia wins #1 with all 3 fallbacks!
-  assert.equal(decodeId(fourSrc[0].id).s, "ia");
-  assert.deepEqual(decodeId(fourSrc[0].id).fb.map((f) => f.s), ["mono", "gd", "pm"]);
+  // Featured artist ties exact artist so top-ranked gd wins #1 with all 4 fallbacks!
+  assert.equal(decodeId(fiveSrc[0].id).s, "gd");
+  assert.deepEqual(decodeId(fiveSrc[0].id).fb.map((f) => f.s), ["kw", "ia", "mono", "pm"]);
 });
 
 test("best-playable retention, strict FLAC-in-MP4 rejection, half-open decay, HTML 206 reject, and matching", async () => {
@@ -1458,7 +1463,7 @@ test("best-playable retention, strict FLAC-in-MP4 rejection, half-open decay, HT
     ],
     { q: "example band starlight theme", title: "Starlight Theme", artist: "Example Band" },
   );
-  // Same song: mono stays #1 WITH duration and embeds gd (which inherits duration=268)!
+  // Same song: gd inherits duration=268 from mono so top-ranked gd stays #1 WITH duration!
   const durInherit = rankAndFilterTracks(
     [
       { id: encodeId({ s: "gd", i: "g-inherit" }), title: "Starlight Theme", artist: "Example Band", format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
@@ -1466,7 +1471,7 @@ test("best-playable retention, strict FLAC-in-MP4 rejection, half-open decay, HT
     ],
     { q: "example band starlight theme", title: "Starlight Theme", artist: "Example Band" },
   );
-  assert.equal(decodeId(durInherit[0].id).s, "mono");
+  assert.equal(decodeId(durInherit[0].id).s, "gd");
   assert.equal(durInherit[0].duration, 268);
   assert.equal(durInherit[1].duration, 268);
   assert.ok(durPref.length === 2);
@@ -1591,4 +1596,323 @@ test("best-playable retention, strict FLAC-in-MP4 rejection, half-open decay, HT
     globalThis.fetch = origFetch2;
     resetSourceMetrics();
   }
+});
+
+test("NetEase non-CF resolver pool failover, HTTPS upgrade, dummy host rejection, and Kuwo parser + stream", async () => {
+  resetSourceMetrics();
+
+  // Kuwo single-quoted pseudo-JSON parser, artist entity decoding (H2/L2), and DoS/escape guards (M1)
+  const parsedKw = parseKuwoJson(
+    "{'abslist':[{'DC_TARGETID':'555001','NAME':'Nocturne&nbsp;No.2-《Demo&nbsp;Series》TV动画片尾曲','ARTIST':'Demo&nbsp;Band&amp;Soloist\\u0026Guest','ALBUM':'Demo &quot;Album&quot;','DURATION':'225','FORMATS':'HIRFLAC|MP3320','MINFO':'level:ff,format:flac,size:27.45Mb'}]}",
+  );
+  assert.equal(parsedKw?.abslist?.[0]?.DC_TARGETID, "555001");
+  assert.equal(cleanKuwoTitle(parsedKw.abslist[0].NAME), "Nocturne No.2");
+  assert.equal(cleanKuwoArtist("Fall&nbsp;Out&nbsp;Quartet"), "Fall Out Quartet");
+  assert.equal(cleanKuwoArtist("Soloist\\u0026Guest"), "Soloist, Guest");
+  assert.equal(cleanKuwoArtist("O&#39;Connor&amp;Ensemble"), "O'Connor, Ensemble");
+  assert.equal(cleanKuwoArtist("Demo&nbsp;Band&amp;Soloist\\u0026Guest"), "Demo Band, Soloist, Guest");
+  assert.equal(parseKuwoJson("{'title':'Don\\'t Play \"Now\"'}").title, 'Don\'t Play "Now"');
+  assert.equal(parseKuwoJson("<html>WAF blocked</html>"), null);
+  assert.equal(parseKuwoJson("{'a':'x\\\ny'}")?.a, "x y");
+  assert.equal(isValidSourceRef({ s: "kw", i: "555001", d: 225 }), true);
+
+  const origFetch = globalThis.fetch;
+  try {
+    const flac24 = buildFlacHeader({ sampleRate: 96000, channels: 2, bitDepth: 24, totalSamples: 96000 * 225 });
+    const flac16 = buildFlacHeader({ sampleRate: 44100, channels: 2, bitDepth: 16, totalSamples: 44100 * 225 });
+
+    // 1. NetEase pool: zddyr returns MP3 downgrade (H1) -> bileizhen self-redirects (M3) ->
+    //    kangqi succeeds with 24-bit FLAC (upgraded http->https!)
+    globalThis.fetch = async (url, opts) => {
+      const u = String(url);
+      if (u.includes("yy.zddyr.top")) {
+        return new Response(JSON.stringify({ code: 200, url: "http://m701.music.126.net/demo/low.mp3", br: 320 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (u.includes("api.bileizhen.top")) {
+        assert.equal(opts?.redirect, "manual");
+        return new Response(null, { status: 302, headers: { location: "/error-page" } });
+      }
+      if (u.includes("ncm.kangqiovo.com")) {
+        return new Response(
+          JSON.stringify({ data: { url: "http://m801.music.126.net/demo/track24.flac" } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u === "https://m801.music.126.net/demo/track24.flac") {
+        return new Response(flac24, {
+          status: 206,
+          headers: { "content-type": "audio/mpeg", "content-range": "bytes 0-25/50000000" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    const neId = encodeId({ s: "gd", i: "ne-pool-1", d: 225 });
+    const neRes = await worker.fetch(new Request(`https://example.workers.dev/stream/${neId}?quality=hires`));
+    assert.equal(neRes.status, 200);
+    const neJson = await neRes.json();
+    assert.equal(neJson.url, "https://m801.music.126.net/demo/track24.flac");
+    assert.equal(neJson.bitDepth, 24);
+    assert.equal(neJson.sampleRate, 96000);
+    assert.equal(neJson.mimeType, "audio/flac");
+
+    // 2. HQ fallback: if all NetEase resolvers only have 320k lossy, lossless returns 200 while strict returns 404;
+    //    bps bitrates (128000) normalize to 128 kbps and are rejected below the 256 kbps HQ floor.
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("yy.zddyr.top")) {
+        if (u.includes("ne-m4a-only")) {
+          return new Response(
+            JSON.stringify({ code: 200, br: 320000, url: "http://m701.music.126.net/demo/only320.m4a" }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (u.includes("ne-low-br")) {
+          return new Response(
+            JSON.stringify({ code: 200, br: 128000, url: "http://m701.music.126.net/demo/low128.mp3" }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ code: 200, url: "http://m701.music.126.net/demo/only320.mp3" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ code: 404 }), { status: 404 });
+    };
+    const neMp3Id = encodeId({ s: "gd", i: "ne-mp3-only", d: 225 });
+    const hqRes = await worker.fetch(new Request(`https://example.workers.dev/stream/${neMp3Id}?quality=lossless`));
+    assert.equal(hqRes.status, 200);
+    assert.equal((await hqRes.json()).codec, "mp3");
+    const strictMp3Res = await worker.fetch(new Request(`https://example.workers.dev/stream/${neMp3Id}?quality=strict`));
+    assert.equal(strictMp3Res.status, 404);
+
+    const neM4aId = encodeId({ s: "gd", i: "ne-m4a-only", d: 225 });
+    const m4aRes = await worker.fetch(new Request(`https://example.workers.dev/stream/${neM4aId}?quality=lossless`));
+    assert.equal(m4aRes.status, 200);
+    const m4aJson = await m4aRes.json();
+    assert.equal(m4aJson.codec, "aac");
+    assert.equal(m4aJson.container, "mp4");
+    assert.equal(m4aJson.mimeType, "audio/mp4");
+    assert.equal(m4aJson.bitrate, 320);
+
+    const neLowId = encodeId({ s: "gd", i: "ne-low-br", d: 225 });
+    assert.equal(
+      (await worker.fetch(new Request(`https://example.workers.dev/stream/${neLowId}?quality=lossless`))).status,
+      404,
+    );
+
+    // 3. Healthy 200/404 catalog misses across all NetEase resolvers must not open the gd circuit.
+    resetSourceMetrics();
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ code: 200, encrypted: true, url: "" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    for (let i = 0; i < 3; i += 1) {
+      const missId = encodeId({ s: "gd", i: `vip-miss-${i}`, d: 200 });
+      assert.equal((await worker.fetch(new Request(`https://example.workers.dev/stream/${missId}`))).status, 404);
+    }
+    assert.equal(isCircuitOpen("gd"), false);
+
+    // 4. Kuwo: dummy trailing-dot gitcode host, encrypted ekey/.kwm, and MP3 downgrade rejected;
+    //    searchKuwo E2E with real ExecutionContext.waitUntil, DC_TARGETID:"0", and double-escaped \\u0026.
+    resetSourceMetrics();
+    const seenKwQualities = [];
+    let zddKwCalled = false;
+    globalThis.fetch = async (url, opts) => {
+      const u = String(url);
+      if (u.includes("search.kuwo.cn/r.s")) {
+        return new Response(
+          "{'abslist':[{'DC_TARGETID':'0','MUSICRID':'MUSIC_555002','NAME':'Nocturne No.2','ARTIST':'Demo&nbsp;Band\\\\\\\\u0026Guest','ALBUM':'Demo','DURATION':'225','FORMATS':'HIRFLAC','MINFO':'format:flac,size:26.0Mb'},{'DC_TARGETID':'555003','NAME':'MP3 Only','ARTIST':'Demo','DURATION':'200','FORMATS':'MP3320','MINFO':'format:mp3'}]}",
+          { status: 200, headers: { "content-type": "text/plain" } },
+        );
+      }
+      if (u.includes("c.wwwweb.top/music/url")) {
+        const body = JSON.parse(opts.body);
+        seenKwQualities.push(body.quality);
+        if (body.musicId === "555002" && body.quality === "flac24bit") {
+          return new Response(
+            JSON.stringify({ code: 200, ekey: "  ", url: "https://raw.gitcode.com./dummy/preview.mp3" }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (body.musicId === "555002" && body.quality === "flac") {
+          return new Response(
+            JSON.stringify({ code: 200, ekey: "", url: "http://car-sycdn.kuwo.cn/demo/555002.flac" }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (body.musicId === "555004" && body.quality === "flac24bit") {
+          return new Response(
+            JSON.stringify({ code: 200, ekey: "", url: "http://car-sycdn.kuwo.cn/demo/downgraded.mp3" }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ code: 200, ekey: "secret-key", url: "http://car-sycdn.kuwo.cn/enc.kwm" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (u.includes("yy.zddyr.top/lx/api/?source=kw&songmid=555004")) {
+        zddKwCalled = true;
+        return new Response(
+          JSON.stringify({ code: 200, br: 950000, url: "http://car-er.kuwo.cn/demo/555004.flac" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u === "https://car-sycdn.kuwo.cn/demo/555002.flac" || u === "https://car-er.kuwo.cn/demo/555004.flac") {
+        return new Response(flac16, {
+          status: 206,
+          headers: { "content-type": "audio/x-flac", "content-range": "bytes 0-25/26000000" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    // Pass a real Cloudflare-like ExecutionContext with waitUntil to verify no ctx.waitUntil recursion.
+    const pendingWaitUntil = [];
+    const execCtx = {
+      waitUntil(promise) {
+        pendingWaitUntil.push(promise);
+      },
+    };
+    const kwSearchRes = await worker.fetch(
+      new Request("https://example.workers.dev/search?q=nocturne+no+2&title=Nocturne+No.2&artist=Demo+Band"),
+      {},
+      execCtx,
+    );
+    await Promise.allSettled(pendingWaitUntil);
+    assert.equal(kwSearchRes.status, 200);
+    const kwSearchJson = await kwSearchRes.json();
+    assert.equal(kwSearchJson.tracks.length, 1);
+    assert.equal(decodeId(kwSearchJson.tracks[0].id).i, "555002");
+    assert.equal(kwSearchJson.tracks[0].artist, "Demo Band, Guest");
+    assert.ok(pendingWaitUntil.length > 0);
+    // Reset after search background prewarm (default lossless mode calls flac) before testing hires/strict retry.
+    seenKwQualities.length = 0;
+
+    // Retries flac24bit -> flac on wwwweb after dummy trailing-dot gitcode URL is rejected.
+    const kwId = encodeId({ s: "kw", i: "555002", d: 225 });
+    const kwRes = await worker.fetch(new Request(`https://example.workers.dev/stream/${kwId}?quality=strict`), {}, execCtx);
+    assert.equal(kwRes.status, 200);
+    const kwJson = await kwRes.json();
+    assert.equal(kwJson.url, "https://car-sycdn.kuwo.cn/demo/555002.flac");
+    assert.equal(kwJson.codec, "flac");
+    assert.equal(kwJson.mimeType, "audio/flac");
+    assert.equal(kwJson.bitDepth, 16);
+    assert.deepEqual(seenKwQualities, ["flac24bit", "flac"]);
+
+    // Rejects wwwweb MP3 downgrade (flac24bit) and encrypted ekey/.kwm (flac) -> falls over to zddyr kw FLAC.
+    const kwFailoverId = encodeId({ s: "kw", i: "555004", d: 225 });
+    const kwFailoverRes = await worker.fetch(
+      new Request(`https://example.workers.dev/stream/${kwFailoverId}?quality=hires`),
+      {},
+      execCtx,
+    );
+    assert.equal(kwFailoverRes.status, 200);
+    assert.equal(zddKwCalled, true);
+    const kwFailoverJson = await kwFailoverRes.json();
+    assert.equal(kwFailoverJson.url, "https://car-er.kuwo.cn/demo/555004.flac");
+    assert.equal(kwFailoverJson.codec, "flac");
+
+    // 5. SSRF redirect on third-party resolver (302 -> metadata IP) is blocked cleanly.
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("yy.zddyr.top")) {
+        return new Response(null, { status: 302, headers: { location: "http://169.254.169.254/latest" } });
+      }
+      return new Response(null, { status: 404 });
+    };
+    const ssrfId = encodeId({ s: "gd", i: "ssrf-check", d: 200 });
+    assert.equal((await worker.fetch(new Request(`https://example.workers.dev/stream/${ssrfId}`))).status, 404);
+  } finally {
+    globalThis.fetch = origFetch;
+    resetSourceMetrics();
+  }
+});
+
+test("concatenated Artist-Title uploads rank below canonical multi-source tracks without false positives", () => {
+  resetSourceMetrics();
+  const ranked = rankAndFilterTracks(
+    [
+      // Single-source concatenated uploads that previously hijacked slot [0] on single-string q searches.
+      { id: encodeId({ s: "kw", i: "kw-concat", d: 195 }), title: "Demo Trio - Overture Theme", artist: "Demo Trio", duration: 195, format: "flac", _source: "kw", _tier: 2, _kbps: 950 },
+      { id: encodeId({ s: "pm", i: "pm-concat", d: 195 }), title: "Demo Trio Overture Theme", artist: "Demo Trio", duration: 195, format: "flac", _source: "pm", _tier: 1, _kbps: 950 },
+      { id: encodeId({ s: "pm", i: "pm-mirror", d: 195 }), title: "Demo Trio Overture Theme", artist: "Demo Trio Overture Theme", duration: 195, format: "flac", _source: "pm", _tier: 1, _kbps: 950 },
+      { id: encodeId({ s: "kw", i: "kw-comp", d: 195 }), title: "Demo Trio - Overture Theme", artist: "Various Artists", duration: 195, format: "flac", _source: "kw", _tier: 2, _kbps: 950 },
+      // Single-source outlier cut on gd (120s) inserted BEFORE the real 195s studio track.
+      { id: encodeId({ s: "gd", i: "gd-cover-120", d: 120 }), title: "Overture Theme", artist: "Demo Trio", duration: 120, format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
+      // Canonical studio entries across 3 sources (195s).
+      { id: encodeId({ s: "gd", i: "gd-canon-195", d: 195 }), title: "Overture Theme", artist: "Demo Trio, Soloist", duration: 195, format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
+      { id: encodeId({ s: "mono", i: "mono-canon-195", d: 195 }), title: "Overture Theme", artist: "Demo Trio, Soloist", duration: 195, format: "flac", _source: "mono", _tier: 3, _kbps: 950 },
+      { id: encodeId({ s: "kw", i: "kw-canon-195", d: 195 }), title: "Overture Theme", artist: "Demo Trio, Soloist", duration: 195, format: "flac", _source: "kw", _tier: 2, _kbps: 950 },
+    ],
+    { q: "Demo Trio Overture Theme" },
+  );
+
+  // Canonical 195s gd entry with cross-source fb wins [0], ahead of the 120s outlier and all concatenated uploads.
+  assert.equal(decodeId(ranked[0].id).i, "gd-canon-195");
+  assert.deepEqual(
+    decodeId(ranked[0].id).fb.map((f) => f.s),
+    ["kw", "mono"],
+  );
+  const topFourIds = ranked.slice(0, 4).map((t) => decodeId(t.id).i);
+  assert.deepEqual(topFourIds, ["gd-canon-195", "gd-cover-120", "kw-canon-195", "mono-canon-195"]);
+  const concatIds = new Set(["kw-concat", "pm-concat", "pm-mirror", "kw-comp"]);
+  for (const row of ranked.slice(0, 4)) {
+    assert.equal(concatIds.has(decodeId(row.id).i), false);
+  }
+
+  // Legitimate titles sharing a word with the artist name or self-titled edition suffixes must NOT be penalized.
+  assert.equal(relevanceScore({ title: "Crimson Crown", artist: "Crown" }, "", "", "Crown Crimson Crown"), 90);
+  assert.equal(relevanceScore({ title: "Crimson Crown", artist: "Crown" }, "", "", "Crimson Crown"), 90);
+  assert.equal(relevanceScore({ title: "Crown of Dawn", artist: "Crown" }, "", "", "Crown of Dawn"), 90);
+  assert.equal(relevanceScore({ title: "Demo Quartet - Remastered", artist: "Demo Quartet" }, "", "", "Demo Quartet"), 90);
+  assert.equal(relevanceScore({ title: "Demo Quartet - Live", artist: "Demo Quartet" }, "", "", "Demo Quartet Live"), 90);
+
+  // Duration-less track from another source must NOT falsely corroborate a first-seen 120s outlier cut over 195s studio!
+  const outlierDurTest = rankAndFilterTracks(
+    [
+      { id: encodeId({ s: "gd", i: "gd-outlier-120", d: 120 }), title: "Sonata Four", artist: "Demo Ensemble", duration: 120, format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
+      { id: encodeId({ s: "pm", i: "pm-nodur" }), title: "Sonata Four", artist: "Demo Ensemble", format: "flac", _source: "pm", _tier: 1, _kbps: 950 },
+      { id: encodeId({ s: "gd", i: "gd-real-195", d: 195 }), title: "Sonata Four", artist: "Demo Ensemble", duration: 195, format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
+      { id: encodeId({ s: "mono", i: "mono-real-195", d: 195 }), title: "Sonata Four", artist: "Demo Ensemble", duration: 195, format: "flac", _source: "mono", _tier: 3, _kbps: 950 },
+    ],
+    { q: "Demo Ensemble Sonata Four" },
+  );
+  assert.equal(decodeId(outlierDurTest[0].id).i, "gd-real-195");
+
+  // Multi-artist compilation upload ("Demo Trio, Soloist - Overture Theme" by "Various Artists") ranks below canonical!
+  const multiArtistComp = rankAndFilterTracks(
+    [
+      { id: encodeId({ s: "kw", i: "kw-multi-comp", d: 195 }), title: "Demo Trio, Soloist - Overture Theme", artist: "Various Artists", duration: 195, format: "flac", _source: "kw", _tier: 2, _kbps: 950 },
+      { id: encodeId({ s: "gd", i: "gd-multi-canon", d: 195 }), title: "Overture Theme", artist: "Demo Trio, Soloist", duration: 195, format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
+    ],
+    { q: "Demo Trio Soloist Overture Theme" },
+  );
+  assert.equal(decodeId(multiArtistComp[0].id).i, "gd-multi-canon");
+
+  // Multi-source self-titled track ("Silver Dawn" by "Silver Dawn") is protected even if ("Dawn" by "Silver") exists.
+  const selfTitledProtected = rankAndFilterTracks(
+    [
+      { id: encodeId({ s: "gd", i: "obscure-dawn", d: 180 }), title: "Dawn", artist: "Silver", duration: 180, format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
+      { id: encodeId({ s: "gd", i: "gd-self-titled", d: 240 }), title: "Silver Dawn", artist: "Silver Dawn", duration: 240, format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
+      { id: encodeId({ s: "mono", i: "mono-self-titled", d: 240 }), title: "Silver Dawn", artist: "Silver Dawn", duration: 240, format: "flac", _source: "mono", _tier: 3, _kbps: 950 },
+    ],
+    { q: "Silver Dawn" },
+  );
+  assert.equal(decodeId(selfTitledProtected[0].id).i, "gd-self-titled");
+
+  // An unrelated artist/title coincidence ("Melody" by "My") must NOT demote "My Melody" by "Other Quartet".
+  const noFalsePositive = rankAndFilterTracks(
+    [
+      { id: encodeId({ s: "gd", i: "obscure-1", d: 180 }), title: "Melody", artist: "My", duration: 180, format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
+      { id: encodeId({ s: "gd", i: "real-my-melody", d: 210 }), title: "My Melody", artist: "Other Quartet", duration: 210, format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
+    ],
+    { q: "My Melody Other Quartet" },
+  );
+  assert.equal(decodeId(noFalsePositive[0].id).i, "real-my-melody");
 });

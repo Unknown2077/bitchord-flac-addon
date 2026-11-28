@@ -10,6 +10,12 @@
 
 # Optional upstream base URL overrides (defaults shown)
 # MONO_BASE=https://tracks.monochrome.st
-# GD_BASE=https://music-api.gdstudio.xyz/api.php
 # NETEASE_SEARCH_URL=https://music.163.com/api/cloudsearch/pc
+# NETEASE_ZDDYR_BASE=https://yy.zddyr.top/lx/api
+# NETEASE_BILEIZHEN_BASE=https://api.bileizhen.top/api/netease
+# NETEASE_KANGQI_BASE=https://ncm.kangqiovo.com/Song_V1
+# WWWWEB_BASE=https://c.wwwweb.top/music/url
+# NETEASE_YUTANG_BASE=https://api.yutangxiaowu.cn/api/music/Song_V1
+# GD_BASE=https://music-api.gdstudio.xyz/api.php
+# KUWO_SEARCH_URL=https://search.kuwo.cn/r.s
 # ARCHIVE_BASE=https://archive.org

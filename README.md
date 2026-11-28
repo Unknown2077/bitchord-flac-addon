@@ -1,4 +1,4 @@
-# Lossless FLAC (BitChord Addon `v1.0.0`)
+# Lossless FLAC (BitChord Addon `v1.1.0`)
 
 A self-hosted Cloudflare Worker addon for **BitChord** that finds and streams **Lossless FLAC** audio across multiple third-party sources with automatic failover, reliable seeking/resuming, and a strict `.flac` only mode.
 
@@ -39,10 +39,17 @@ https://flac-unknown2077.your-subdomain.workers.dev
 
 Enabled out of the box (routed automatically by live speed and health):
 
+- **NetEase**: metadata, artwork, and 16-bit / 24-bit Hi-Res FLAC via a multi-host resolver pool.
+- **Kuwo**: independent 16-bit and 24-bit FLAC catalog with direct CDN streaming and resolver failover.
 - **Monochrome**: 16-bit and 24-bit FLAC catalog.
 - **Internet Archive**: direct FLAC for archived albums, classics, and live recordings.
-- **NetEase / GDStudio**: metadata, artwork, and additional FLAC fallback.
 - **PencariMusic** *(optional)*: extra FLAC fallback with self-healing Range proxy when `PENCARI_BASE` is configured.
+
+## Search Ranking & Failover
+
+- **Canonical studio matching**: single-query searches match exact `artist + title` combinations, demote concatenated `"Artist - Title"` / self-mirroring uploads when a canonical sibling exists, and prefer tracks corroborated across multiple sources over single-source outlier cuts.
+- **Duration-safe failover**: cross-source fallback chains only link recordings within 3 seconds of the same runtime, and `/stream` verifies native FLAC `STREAMINFO` headers (sample rate, bit depth, and actual duration) before serving playback.
+- **Live speed & health routing**: EWMA latency tracking and half-open circuit breakers route requests to the fastest healthy source while ignoring normal catalog misses.
 
 ## Optional Configuration
 
@@ -53,7 +60,8 @@ For production, set secrets with `npx wrangler secret put KEY`:
 | --- | --- |
 | `ADDON_SECRET` | Locks all routes behind `/YOUR_SECRET/...` so only you can use your Worker. |
 | `PENCARI_BASE` | Optional PencariMusic API base URL (disabled when unset). |
-| `MONO_BASE`, `GD_BASE`, `NETEASE_SEARCH_URL`, `ARCHIVE_BASE` | Optional upstream URL overrides. |
+| `MONO_BASE`, `GD_BASE`, `NETEASE_SEARCH_URL`, `KUWO_SEARCH_URL`, `ARCHIVE_BASE` | Optional catalog and primary upstream URL overrides. |
+| `NETEASE_ZDDYR_BASE`, `NETEASE_BILEIZHEN_BASE`, `NETEASE_KANGQI_BASE`, `WWWWEB_BASE`, `NETEASE_YUTANG_BASE` | Optional NetEase and Kuwo resolver pool URL overrides (defaults in [.dev.vars.example](.dev.vars.example)). |
 
 > **Tip:** Self-host your own Worker instead of sharing a public `*.workers.dev` URL so you don't hit Cloudflare's free daily limit or upstream per-IP rate limits. Connecting a custom domain also enables Cloudflare edge caching.
 
