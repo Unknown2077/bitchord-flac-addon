@@ -1,4 +1,4 @@
-// BitChord addon: Speed-Benchmarked Lossless FLAC Aggregator (v1.1.0)
+// BitChord addon: Speed-Benchmarked Lossless FLAC Aggregator (v1.1.1)
 // - Pure Lossless FLAC priority (strict mode guarantees verified .flac container)
 // - Best-playable multi-source failover across 5 sources (gd -> kw -> ia -> mono -> pm)
 // - Half-open circuit breakers + strict Cloudflare Workers IoContext isolation
@@ -9,7 +9,7 @@
 const MANIFEST = {
   id: "dev.unknown2077.flac",
   name: "Lossless FLAC",
-  version: "1.1.0",
+  version: "1.1.1",
   resources: ["search", "stream"],
   allowDownloads: 1,
   settings: [
@@ -36,6 +36,7 @@ const DEFAULT_GD_BASE = "https://music-api.gdstudio.xyz/api.php";
 const DEFAULT_KUWO_SEARCH_URL = "https://search.kuwo.cn/r.s";
 const DEFAULT_MONO_BASE = "https://tracks.monochrome.st";
 const DEFAULT_ARCHIVE_BASE = "https://archive.org";
+const DEFAULT_ITUNES_BASE = "https://itunes.apple.com";
 const DUMMY_AUDIO_HOST_RE = /(?:^|\.)(?:gitcode\.com|github\.com|githubusercontent\.com)$/i;
 const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -768,6 +769,161 @@ const TITLE_SEPARATOR_RE =
   /\s+[-–—|]\s+|(?<=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])[-–—|](?=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])/u;
 const EDITION_SUFFIX_RE =
   /^(?:live|remaster(?:ed)?|deluxe|acoustic|demo|mono|stereo|instrumental|karaoke|radio\s+edit|edit|version|remix|mix|explicit|clean|\d{4})$/i;
+const CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const LATIN_CHAR_RE = /[a-z]/i;
+const CJK_CORE_STRIP_RE = /[\s\p{P}・～〜ー\-]+/gu;
+const BILINGUAL_NON_TITLE_RE =
+  /^(?:off\s*vocal|tv\s*size|anime\s*size|short\s*ver\.?|full\s*ver\.?|inst\.?|instrumental|karaoke|live|remix|remaster(?:ed)?|acoustic|demo|cover|edit|radio\s*edit|version|mix|explicit|clean|official\s*(?:audio|video|mv)|mv|pv)$/i;
+
+function normalizeCjkCore(text) {
+  return String(text || "")
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(CJK_CORE_STRIP_RE, "")
+    .trim();
+}
+
+export function extractBilingualTitle(rawTitle, rawArtist = "") {
+  const cleaned = String(rawTitle || "").trim();
+  if (!cleaned || !CJK_CHAR_RE.test(cleaned) || !LATIN_CHAR_RE.test(cleaned)) return null;
+  const normArtist = normalizeText(rawArtist);
+  const primTargetArtist = primaryArtist(rawArtist);
+  const isValidPair = (cjk, latin) => {
+    const c = cjk.trim();
+    const l = latin.trim();
+    if (!c || !l) return null;
+    if (!CJK_CHAR_RE.test(c) || LATIN_CHAR_RE.test(c)) return null;
+    if (!LATIN_CHAR_RE.test(l) || CJK_CHAR_RE.test(l)) return null;
+    const normLatin = normalizeText(l);
+    if (!normLatin) return null;
+    if (normArtist && (normLatin === normArtist || primaryArtist(l) === primTargetArtist)) return null;
+    if (BILINGUAL_NON_TITLE_RE.test(l) || BILINGUAL_NON_TITLE_RE.test(normLatin)) return null;
+    if (PENALTY_TAG_REGEXES.some((re) => re.test(l))) return null;
+    const cjkCore = normalizeCjkCore(c);
+    if (!cjkCore) return null;
+    return { cjk: c, latin: l, cjkCore };
+  };
+
+  const dashParts = cleaned.split(/\s+[-–—|]+\s+/);
+  if (dashParts.length === 2) {
+    return isValidPair(dashParts[0], dashParts[1]) || isValidPair(dashParts[1], dashParts[0]);
+  }
+  const bracketMatch = /^([^()\[\]]+?)\s*[(\[（【「『]([^()\[\]（）【】「」『』]+)[)\]）】」』]\s*$/.exec(cleaned);
+  if (bracketMatch) {
+    return isValidPair(bracketMatch[2], bracketMatch[1]);
+  }
+  return null;
+}
+
+function applyBilingualTitleBridge(tracks, bilingual, targetArtist = "") {
+  if (!bilingual || !Array.isArray(tracks) || tracks.length === 0) return tracks;
+  const targetPrimArtist = primaryArtist(targetArtist || bilingual.artist || "");
+  const targetNormArtist = normalizeText(targetArtist || bilingual.artist || "");
+  return tracks.map((track) => {
+    const raw = String(track.title || "").trim();
+    if (!raw || !CJK_CHAR_RE.test(raw) || LATIN_CHAR_RE.test(raw) || /[(\[（【「『\-–—|]/.test(raw)) {
+      return track;
+    }
+    if (normalizeCjkCore(raw) !== bilingual.cjkCore) return track;
+    if (targetPrimArtist) {
+      const trackPrim = primaryArtist(track.artist);
+      const trackNorm = normalizeText(track.artist);
+      const artistOk =
+        trackPrim === targetPrimArtist ||
+        (targetNormArtist && trackNorm && (trackNorm.includes(targetNormArtist) || targetNormArtist.includes(trackNorm)));
+      if (!artistOk) return track;
+    }
+    const bridgedArtist =
+      bilingual.bridgeArtist && CJK_CHAR_RE.test(String(track.artist || "")) && !LATIN_CHAR_RE.test(String(track.artist || ""))
+        ? bilingual.bridgeArtist
+        : track.artist;
+    return { ...track, title: `${raw} - ${bilingual.latin}`, artist: bridgedArtist };
+  });
+}
+
+function stripArtistFromQuery(query, artist) {
+  const qNorm = normalizeText(query);
+  const aNorm = normalizeText(artist);
+  if (!qNorm || !aNorm || qNorm === aNorm) return "";
+  if (qNorm.endsWith(` ${aNorm}`)) return qNorm.slice(0, -(aNorm.length + 1)).trim();
+  if (qNorm.startsWith(`${aNorm} `)) return qNorm.slice(aNorm.length + 1).trim();
+  const aTokens = aNorm.split(" ").filter(Boolean);
+  const qTokens = qNorm.split(" ").filter(Boolean);
+  if (aTokens.length && aTokens.every((t) => qTokens.includes(t))) {
+    const aSet = new Set(aTokens);
+    const rem = qTokens.filter((t) => !aSet.has(t)).join(" ").trim();
+    if (rem) return rem;
+  }
+  return "";
+}
+
+async function lookupJapaneseBilingualBridge(query, { ctx = null, env = null, edgeCacheEnabled = true } = {}) {
+  const normQ = normalizeText(query);
+  const qTokens = tokenize(query);
+  if (!normQ || qTokens.length < 2 || CJK_CHAR_RE.test(query)) return null;
+
+  const cacheKey = `itunes-jp-bridge:${encodeURIComponent(normQ)}`;
+  return cached(
+    cacheKey,
+    TTL_SEARCH_FRESH_MS,
+    async () => {
+      const base = getEnvUrl(env, "ITUNES_BASE", DEFAULT_ITUNES_BASE);
+      const searchUrl = `${base}/search?term=${encodeURIComponent(query)}&entity=song&country=JP&lang=ja_jp&limit=5`;
+      const res = await fetchJsonWithStatus(searchUrl, 1800, { "user-agent": BROWSER_UA });
+      const rows = Array.isArray(res.data?.results) ? res.data.results : [];
+      if (!rows.length) return null;
+
+      const qLower = query.toLowerCase();
+      const wantsVariant = /\b(?:off\s*vocal|inst(?:rumental)?|karaoke|anime\s*size|tv\s*size)\b/i.test(qLower);
+      let picked = null;
+      for (const row of rows) {
+        const rawName = String(row?.trackName || "").trim();
+        const rawArtist = String(row?.artistName || "").trim();
+        if (!rawName || !rawArtist || !CJK_CHAR_RE.test(rawName) || LATIN_CHAR_RE.test(rawName)) continue;
+        const nameLower = rawName.toLowerCase();
+        if (
+          !wantsVariant &&
+          (/\b(?:off\s*vocal|inst(?:rumental)?|karaoke|anime\s*size|tv\s*size)\b/i.test(nameLower) ||
+            PENALTY_TAG_REGEXES.some((re) => re.test(nameLower)))
+        ) {
+          continue;
+        }
+        picked = row;
+        break;
+      }
+      if (!picked) return null;
+
+      const jpTitle = String(picked.trackName).trim();
+      const jpArtist = String(picked.artistName).trim();
+      const cjkCore = normalizeCjkCore(jpTitle);
+      if (!cjkCore) return null;
+
+      // Artist already in Latin and present in query (e.g. "nocturne echo demo synth").
+      const stripped = !CJK_CHAR_RE.test(jpArtist) ? stripArtistFromQuery(query, jpArtist) : "";
+      if (stripped && LATIN_CHAR_RE.test(stripped) && !CJK_CHAR_RE.test(stripped)) {
+        return { cjk: jpTitle, latin: stripped, cjkCore, artist: jpArtist, bridgeArtist: jpArtist };
+      }
+
+      // JP artist is CJK: verify English title + artist via iTunes US lookup by trackId.
+      if (picked.trackId) {
+        const usUrl = `${base}/lookup?id=${encodeURIComponent(String(picked.trackId))}&country=US`;
+        const usRes = await fetchJsonWithStatus(usUrl, 1500, { "user-agent": BROWSER_UA });
+        const usRow = Array.isArray(usRes.data?.results) ? usRes.data.results[0] : null;
+        const usTitle = String(usRow?.trackName || "").trim();
+        const usArtist = String(usRow?.artistName || "").trim();
+        if (usTitle && usArtist && LATIN_CHAR_RE.test(usTitle) && !CJK_CHAR_RE.test(usTitle)) {
+          const usAll = normalizeText(`${usTitle} ${usArtist}`);
+          const hits = qTokens.filter((t) => usAll.includes(t)).length;
+          if (hits / qTokens.length >= 0.75) {
+            return { cjk: jpTitle, latin: usTitle, cjkCore, artist: jpArtist, bridgeArtist: usArtist };
+          }
+        }
+      }
+      return null;
+    },
+    { ctx, edgeCacheEnabled, shouldCache: (v) => v !== undefined },
+  );
+}
 
 export function relevanceScore(track, targetTitle, targetArtist, rawQuery) {
   const trackTitle = normalizeText(track.title);
@@ -3975,12 +4131,21 @@ export default {
 
       if (!effectiveQuery) return json({ tracks: [] });
 
+      // When BitChord sends an English-only `q` alongside a bilingual `title` ("CJK - Latin" / "Latin (CJK)"),
+      // query Asian catalogs (NetEase, Kuwo, PM) using the native CJK title + artist so they don't miss.
+      const bilingual = extractBilingualTitle(title, artist);
+      const cjkQuery =
+        bilingual && !CJK_CHAR_RE.test(effectiveQuery)
+          ? cleanSearchQuery(artist ? `${bilingual.cjk} ${artist}` : bilingual.cjk).slice(0, MAX_QUERY_LENGTH)
+          : effectiveQuery;
+
       const key = encodeURIComponent(effectiveQuery.toLowerCase());
+      const cjkKey = encodeURIComponent(cjkQuery.toLowerCase());
       const titleKey = encodeURIComponent(title.toLowerCase());
       const artistKey = encodeURIComponent(artist.toLowerCase());
       const modeTag = `${preferFastCd ? "cd" : "hr"}-${strictOnly ? "st" : "hq"}`;
-      const searchCacheKey = `search:v3:${modeTag}:${key}:${titleKey}:${artistKey}`;
-      const emptyCacheKey = `search-empty:v3:${modeTag}:${key}:${titleKey}:${artistKey}`;
+      const searchCacheKey = `search:v5:${modeTag}:${key}:${titleKey}:${artistKey}`;
+      const emptyCacheKey = `search-empty:v5:${modeTag}:${key}:${titleKey}:${artistKey}`;
 
       if (getL1(emptyCacheKey) === true) {
         return json({ tracks: [] });
@@ -3992,15 +4157,15 @@ export default {
         TTL_SEARCH_STALE_MS,
         async () => {
           const gdPromise = cached(
-            `gd:${key}`,
+            `gd:${cjkKey}`,
             TTL_SEARCH_FRESH_MS,
-            () => safeList(() => searchGdNetease(effectiveQuery, ctx, { env })),
+            () => safeList(() => searchGdNetease(cjkQuery, ctx, { env })),
             { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
           );
           const kwPromise = cached(
-            `kw:${key}`,
+            `kw:${cjkKey}`,
             TTL_SEARCH_FRESH_MS,
-            () => safeList(() => searchKuwo(effectiveQuery, ctx, { env })),
+            () => safeList(() => searchKuwo(cjkQuery, ctx, { env })),
             { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
           );
           const monoPromise = cached(
@@ -4010,9 +4175,9 @@ export default {
             { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
           );
           const pmPromise = cached(
-            `pm:${modeTag}:${key}`,
+            `pm:${modeTag}:${cjkKey}`,
             TTL_SEARCH_FRESH_MS,
-            () => safeList(() => searchPencari(effectiveQuery, { preferFastCd, strictOnly, env }, ctx)),
+            () => safeList(() => searchPencari(cjkQuery, { preferFastCd, strictOnly, env }, ctx)),
             { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
           );
           const archivePromise = cached(
@@ -4023,12 +4188,16 @@ export default {
           );
 
           const rankAll = (gdRows, kwRows, monoRows, pmRows, archiveRows) =>
-            rankAndFilterTracks([...gdRows, ...kwRows, ...monoRows, ...pmRows, ...archiveRows], {
-              q: effectiveQuery,
-              title,
+            applyBilingualTitleBridge(
+              rankAndFilterTracks([...gdRows, ...kwRows, ...monoRows, ...pmRows, ...archiveRows], {
+                q: effectiveQuery,
+                title,
+                artist,
+                preferFastCd,
+              }),
+              bilingual,
               artist,
-              preferFastCd,
-            });
+            );
 
           const pmEnabled = Boolean(getPencariBase(env));
           const hadOpenCircuit =
@@ -4063,16 +4232,69 @@ export default {
 
           let initialRanked = rankAll(gd, kw, mono, pm, archive);
 
+          // Cross-script fallback for clients that only send Latin `q` (no `title`/`artist` params):
+          // if the normal Latin search found no full-token match (top rel < 70), resolve the native
+          // CJK title via iTunes JP and query Asian catalogs (gd, kw, pm) in CJK.
+          const topInitialRel = initialRanked.length
+            ? relevanceScore(initialRanked[0], title, artist, effectiveQuery)
+            : 0;
+          if (!bilingual && !CJK_CHAR_RE.test(effectiveQuery) && topInitialRel < 70) {
+            const jpBridge = await lookupJapaneseBilingualBridge(effectiveQuery, {
+              ctx,
+              env,
+              edgeCacheEnabled,
+            });
+            if (jpBridge) {
+              const bridgeQuery = cleanSearchQuery(`${jpBridge.cjk} ${jpBridge.artist}`).slice(0, MAX_QUERY_LENGTH);
+              const bridgeKey = encodeURIComponent(bridgeQuery.toLowerCase());
+              const [bGd, bKw, bPm] = await Promise.all([
+                cached(
+                  `gd:${bridgeKey}`,
+                  TTL_SEARCH_FRESH_MS,
+                  () => safeList(() => searchGdNetease(bridgeQuery, ctx, { env })),
+                  { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
+                ),
+                cached(
+                  `kw:${bridgeKey}`,
+                  TTL_SEARCH_FRESH_MS,
+                  () => safeList(() => searchKuwo(bridgeQuery, ctx, { env })),
+                  { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
+                ),
+                pmEnabled
+                  ? cached(
+                      `pm:${modeTag}:${bridgeKey}`,
+                      TTL_SEARCH_FRESH_MS,
+                      () => safeList(() => searchPencari(bridgeQuery, { preferFastCd, strictOnly, env }, ctx)),
+                      { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
+                    )
+                  : [],
+              ]);
+              if (bGd.length + bKw.length + bPm.length > 0) {
+                fastCutoffUsed = false;
+                initialRanked = applyBilingualTitleBridge(
+                  rankAndFilterTracks([...bGd, ...bKw, ...bPm, ...mono, ...archive], {
+                    q: bridgeQuery,
+                    title: `${jpBridge.cjk} - ${jpBridge.latin}`,
+                    artist: jpBridge.artist,
+                    preferFastCd,
+                  }),
+                  jpBridge,
+                  jpBridge.artist,
+                );
+              }
+            }
+          }
+
           // Last-resort circuit bypass: if normal search returned 0 tracks because primary sources
           // were circuit-open, probe them anyway so temporary bursts never cause a total blackout.
           if (initialRanked.length === 0 && hadOpenCircuit) {
             fastCutoffUsed = false;
             const [retryGd, retryKw, retryMono, retryPm] = await Promise.all([
-              isCircuitOpen("gd") ? safeList(() => searchGdNetease(effectiveQuery, ctx, { ignoreCircuit: true, env })) : [],
-              isCircuitOpen("kw") ? safeList(() => searchKuwo(effectiveQuery, ctx, { ignoreCircuit: true, env })) : [],
+              isCircuitOpen("gd") ? safeList(() => searchGdNetease(cjkQuery, ctx, { ignoreCircuit: true, env })) : [],
+              isCircuitOpen("kw") ? safeList(() => searchKuwo(cjkQuery, ctx, { ignoreCircuit: true, env })) : [],
               isCircuitOpen("mono") ? safeList(() => searchMonochrome(effectiveQuery, ctx, { ignoreCircuit: true, env })) : [],
               pmEnabled && isCircuitOpen("pm")
-                ? safeList(() => searchPencari(effectiveQuery, { preferFastCd, strictOnly, ignoreCircuit: true, env }, ctx))
+                ? safeList(() => searchPencari(cjkQuery, { preferFastCd, strictOnly, ignoreCircuit: true, env }, ctx))
                 : [],
             ]);
             if (retryGd.length) gd = retryGd;

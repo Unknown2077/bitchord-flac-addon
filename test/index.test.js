@@ -12,6 +12,7 @@ import worker, {
   durationSeconds,
   encodeId,
   estimateKbps,
+  extractBilingualTitle,
   getBenchmarkSnapshot,
   getBlockBounds,
   getSourceScore,
@@ -387,11 +388,11 @@ test("validation, secret prefix, path traversal, empty relevance, and 3h Archive
   assert.equal(await headMan.text(), "");
 });
 
-test("v1.1.0 manifest ETag 304, unknown stream 404, and FLAC-first source ranking", async () => {
+test("v1.1.1 manifest ETag 304, unknown stream 404, and FLAC-first source ranking", async () => {
   resetSourceMetrics();
   const manRes = await worker.fetch(new Request("https://example.workers.dev/manifest.json"));
   const etag = manRes.headers.get("etag");
-  assert.equal(etag, '"v1.1.0"');
+  assert.equal(etag, '"v1.1.1"');
   const manJson = await manRes.json();
   assert.equal(manJson.name, "Lossless FLAC");
   const notMod = await worker.fetch(
@@ -941,7 +942,7 @@ test("E2E worker.fetch for OPTIONS, POST 405, /benchmark, /play/pm (HTML guard +
   const bench = await worker.fetch(new Request("https://example.workers.dev/benchmark"));
   assert.equal(bench.status, 200);
   const benchJson = await bench.json();
-  assert.equal(benchJson.version, "1.1.0");
+  assert.equal(benchJson.version, "1.1.1");
   assert.equal(benchJson.ranking.length, 5);
 
   const origFetch = globalThis.fetch;
@@ -1601,13 +1602,13 @@ test("best-playable retention, strict FLAC-in-MP4 rejection, half-open decay, HT
 test("NetEase non-CF resolver pool failover, HTTPS upgrade, dummy host rejection, and Kuwo parser + stream", async () => {
   resetSourceMetrics();
 
-  // Kuwo single-quoted pseudo-JSON parser, artist entity decoding (H2/L2), and DoS/escape guards (M1)
+  // Kuwo single-quoted pseudo-JSON parser, artist entity decoding, and escape guards
   const parsedKw = parseKuwoJson(
     "{'abslist':[{'DC_TARGETID':'555001','NAME':'Nocturne&nbsp;No.2-《Demo&nbsp;Series》TV动画片尾曲','ARTIST':'Demo&nbsp;Band&amp;Soloist\\u0026Guest','ALBUM':'Demo &quot;Album&quot;','DURATION':'225','FORMATS':'HIRFLAC|MP3320','MINFO':'level:ff,format:flac,size:27.45Mb'}]}",
   );
   assert.equal(parsedKw?.abslist?.[0]?.DC_TARGETID, "555001");
   assert.equal(cleanKuwoTitle(parsedKw.abslist[0].NAME), "Nocturne No.2");
-  assert.equal(cleanKuwoArtist("Fall&nbsp;Out&nbsp;Quartet"), "Fall Out Quartet");
+  assert.equal(cleanKuwoArtist("String&nbsp;Chamber&nbsp;Quartet"), "String Chamber Quartet");
   assert.equal(cleanKuwoArtist("Soloist\\u0026Guest"), "Soloist, Guest");
   assert.equal(cleanKuwoArtist("O&#39;Connor&amp;Ensemble"), "O'Connor, Ensemble");
   assert.equal(cleanKuwoArtist("Demo&nbsp;Band&amp;Soloist\\u0026Guest"), "Demo Band, Soloist, Guest");
@@ -1621,7 +1622,7 @@ test("NetEase non-CF resolver pool failover, HTTPS upgrade, dummy host rejection
     const flac24 = buildFlacHeader({ sampleRate: 96000, channels: 2, bitDepth: 24, totalSamples: 96000 * 225 });
     const flac16 = buildFlacHeader({ sampleRate: 44100, channels: 2, bitDepth: 16, totalSamples: 44100 * 225 });
 
-    // 1. NetEase pool: zddyr returns MP3 downgrade (H1) -> bileizhen self-redirects (M3) ->
+    // 1. NetEase pool: zddyr returns MP3 downgrade -> bileizhen self-redirects ->
     //    kangqi succeeds with 24-bit FLAC (upgraded http->https!)
     globalThis.fetch = async (url, opts) => {
       const u = String(url);
@@ -1915,4 +1916,150 @@ test("concatenated Artist-Title uploads rank below canonical multi-source tracks
     { q: "My Melody Other Quartet" },
   );
   assert.equal(decodeId(noFalsePositive[0].id).i, "real-my-melody");
+});
+
+test("bilingual CJK-Latin titles bridge katakana prolonged marks and query Asian catalogs in CJK", async () => {
+  resetSourceMetrics();
+
+  // Parser handles CJK-Latin, Latin-CJK, and Latin (CJK), while rejecting Artist and version tags.
+  assert.deepEqual(extractBilingualTitle("ノクターンエコー - Nocturne Echo", "Demo Synth"), {
+    cjk: "ノクターンエコー",
+    latin: "Nocturne Echo",
+    cjkCore: "ノクタンエコ",
+  });
+  assert.deepEqual(extractBilingualTitle("Nocturne Echo (ノクターンエコー)", "Demo Synth"), {
+    cjk: "ノクターンエコー",
+    latin: "Nocturne Echo",
+    cjkCore: "ノクタンエコ",
+  });
+  assert.equal(extractBilingualTitle("紅ノ月 - Demo Synth", "Demo Synth"), null);
+  assert.equal(extractBilingualTitle("ノクターンエコー - Off Vocal", "Demo Synth"), null);
+  assert.equal(extractBilingualTitle("ノクターンエコー - Anime Size", "Demo Synth"), null);
+
+  // E2E /search: BitChord sends English-only `q` + bilingual `title` ("CJK - Latin") + `artist`.
+  const origFetch = globalThis.fetch;
+  const seenNeteaseQueries = [];
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("music.163.com/api/cloudsearch/pc")) {
+        const parsedUrl = new URL(u);
+        const s = parsedUrl.searchParams.get("s") || "";
+        seenNeteaseQueries.push(s);
+        if (s.includes("ノクターンエコー")) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              result: {
+                songCount: 2,
+                songs: [
+                  {
+                    id: 900101,
+                    name: "ノクターンエコー",
+                    ar: [{ name: "Demo Synth" }],
+                    al: { name: "ノクターンエコー" },
+                    dt: 225000,
+                  },
+                  {
+                    id: 900102,
+                    name: "ノクターンエコー (Off Vocal)",
+                    ar: [{ name: "Demo Synth" }],
+                    al: { name: "ノクターンエコー" },
+                    dt: 226000,
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ code: 200, result: { songCount: 0, songs: [] } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (u.includes("search.kuwo.cn/r.s")) {
+        const parsedUrl = new URL(u);
+        if ((parsedUrl.searchParams.get("all") || "").includes("ノクターンエコー")) {
+          return new Response(
+            "{'abslist':[{'DC_TARGETID':'900201','NAME':'ノクターンエコー','ARTIST':'Demo&nbsp;Synth','ALBUM':'ノクターンエコー','DURATION':'226','FORMATS':'HIRFLAC','MINFO':'format:flac,size:26.0Mb'}]}",
+            { status: 200, headers: { "content-type": "text/plain" } },
+          );
+        }
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    const req = new Request(
+      `https://example.workers.dev/search?q=${encodeURIComponent("nocturne echo demo synth")}&title=${encodeURIComponent("ノクターンエコー - Nocturne Echo")}&artist=${encodeURIComponent("Demo Synth")}`,
+    );
+    const res = await worker.fetch(req);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.ok(seenNeteaseQueries.some((s) => s.includes("ノクターンエコー")));
+    assert.equal(body.tracks[0].title, "ノクターンエコー - Nocturne Echo");
+    assert.equal(body.tracks[0].artist, "Demo Synth");
+    assert.equal(body.tracks[0].duration, 225);
+    assert.deepEqual(
+      decodeId(body.tracks[0].id).fb.map((f) => f.s),
+      ["kw"],
+    );
+    // Off Vocal take must NEVER be rewritten to look like the vocal studio cut!
+    const offVocal = body.tracks.find((t) => t.title.includes("Off Vocal"));
+    assert.ok(offVocal);
+    assert.equal(offVocal.title, "ノクターンエコー (Off Vocal)");
+
+    // E2E q-only client (no title/artist params): falls back to iTunes JP when Latin search has no full-token match!
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("itunes.apple.com/search")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              { trackId: 777111, trackName: "ノクターンエコー (Off Vocal)", artistName: "Demo Synth", trackTimeMillis: 226000 },
+              { trackId: 777112, trackName: "ノクターンエコー", artistName: "Demo Synth", trackTimeMillis: 225000 },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("music.163.com/api/cloudsearch/pc")) {
+        const s = new URL(u).searchParams.get("s") || "";
+        if (s.includes("ノクターンエコー")) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              result: {
+                songCount: 1,
+                songs: [{ id: 900105, name: "ノクターンエコー", ar: [{ name: "Demo Synth" }], al: { name: "ノクターンエコー" }, dt: 225000 }],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            result: {
+              songCount: 1,
+              songs: [{ id: 900999, name: "Echo Only", ar: [{ name: "Other Act" }], al: { name: "Other" }, dt: 300000 }],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    };
+    const qOnlyRes = await worker.fetch(
+      new Request(`https://example.workers.dev/search?quality=lossless&q=${encodeURIComponent("nocturne echo demo synth")}`),
+    );
+    assert.equal(qOnlyRes.status, 200);
+    const qOnlyBody = await qOnlyRes.json();
+    assert.equal(qOnlyBody.tracks[0].title, "ノクターンエコー - nocturne echo");
+    assert.equal(qOnlyBody.tracks[0].artist, "Demo Synth");
+    assert.equal(qOnlyBody.tracks[0].duration, 225);
+  } finally {
+    globalThis.fetch = origFetch;
+    resetSourceMetrics();
+  }
 });

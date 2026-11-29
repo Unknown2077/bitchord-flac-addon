@@ -1,4 +1,4 @@
-# Lossless FLAC (BitChord Addon `v1.1.0`)
+# Lossless FLAC (BitChord Addon `v1.1.1`)
 
 A self-hosted Cloudflare Worker addon for **BitChord** that finds and streams **Lossless FLAC** audio across multiple third-party sources with automatic failover, reliable seeking/resuming, and a strict `.flac` only mode.
 
