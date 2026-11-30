@@ -1,4 +1,4 @@
-// BitChord addon: Speed-Benchmarked Lossless FLAC Aggregator (v1.1.1)
+// BitChord addon: Speed-Benchmarked Lossless FLAC Aggregator (v1.1.2)
 // - Pure Lossless FLAC priority (strict mode guarantees verified .flac container)
 // - Best-playable multi-source failover across 5 sources (gd -> kw -> ia -> mono -> pm)
 // - Half-open circuit breakers + strict Cloudflare Workers IoContext isolation
@@ -9,7 +9,7 @@
 const MANIFEST = {
   id: "dev.unknown2077.flac",
   name: "Lossless FLAC",
-  version: "1.1.1",
+  version: "1.1.2",
   resources: ["search", "stream"],
   allowDownloads: 1,
   settings: [
@@ -36,6 +36,7 @@ const DEFAULT_GD_BASE = "https://music-api.gdstudio.xyz/api.php";
 const DEFAULT_KUWO_SEARCH_URL = "https://search.kuwo.cn/r.s";
 const DEFAULT_MONO_BASE = "https://tracks.monochrome.st";
 const DEFAULT_ARCHIVE_BASE = "https://archive.org";
+const DEFAULT_DEEZER_BASE = "https://api.deezer.com";
 const DEFAULT_ITUNES_BASE = "https://itunes.apple.com";
 const DUMMY_AUDIO_HOST_RE = /(?:^|\.)(?:gitcode\.com|github\.com|githubusercontent\.com)$/i;
 const BROWSER_UA =
@@ -103,17 +104,45 @@ const ATMOS_SKIP_RE = /eac3[_-]?joc|ec-?3|ac-?4|dolby[_ -]?atmos/i;
 const LOSSLESS_FORMAT_RE = /^(flac|alac|wav|aiff)$/i;
 const HQ_LOSSY_FORMAT_RE = /^(mp3|aac|m4a|mp4|opus|ogg)$/i;
 const SAFE_AUDIO_CT_RE = /^(?:audio\/|application\/octet-stream(?:\s*;|$))/i;
-const PENALTY_TAG_REGEXES = [
-  "drumless",
-  "instrumental",
-  "karaoke",
-  "acapella",
-  "a capella",
-  "sped up",
-  "slowed",
-  "live",
-  "bootleg",
-].map((tag) => new RegExp(`\\b${tag.replace(/\s+/g, "\\s+")}\\b`, "i"));
+const HARD_PENALTY_TAG_REGEXES = [
+  ...[
+    "instrumental",
+    "off vocal",
+    "off-vocal",
+    "vocal off",
+    "less vocal",
+    "without vocal",
+    "backing track",
+    "minus one",
+    "karaoke",
+    "originally performed by",
+    "in the style of",
+    "made famous by",
+    "tribute to",
+  ].map((tag) => new RegExp(`\\b${tag.replace(/\s+/g, "\\s+")}\\b`, "i")),
+  /(?:^|[^\p{L}\p{N}])inst\.?(?=$|[^\p{L}\p{N}])/iu,
+  /(?:伴奏|纯音乐|无人声|消音|カラオケ|インスト(?:ゥ?ル?メンタル|(?=$|[^\p{Script=Katakana}ー]))|オフ[・\s]?[ボヴ]ーカル|ボーカルオフ|歌なし|ボーカルなし|翻自)/u,
+];
+const SOFT_PENALTY_TAG_REGEXES = [
+  ...[
+    "drumless",
+    "acapella",
+    "a capella",
+    "sped up",
+    "slowed",
+    "live",
+    "bootleg",
+    "tv size",
+    "tv-size",
+    "anime size",
+    "anime-size",
+    "game size",
+    "game-size",
+  ].map((tag) => new RegExp(`\\b${tag.replace(/\s+/g, "\\s+")}\\b`, "i")),
+  /\bshort\s+ver(?:sion)?\b/i,
+  /(?:テレビサイズ|アニメサイズ|ゲームサイズ|ショート\s*(?:サイズ|バージョン|ver\.?)|TV版|动画版)/iu,
+];
+const PENALTY_TAG_REGEXES = [...HARD_PENALTY_TAG_REGEXES, ...SOFT_PENALTY_TAG_REGEXES];
 
 const KNOWN_SOURCES = ["gd", "kw", "ia", "mono", "pm"];
 
@@ -772,8 +801,25 @@ const EDITION_SUFFIX_RE =
 const CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 const LATIN_CHAR_RE = /[a-z]/i;
 const CJK_CORE_STRIP_RE = /[\s\p{P}・～〜ー\-]+/gu;
+const BRIDGE_FORBIDDEN_PUNCT_RE = /[(\[（【「『［《〈〔\-–—|]/;
+const EAST_ASIAN_ISRC_RE = /^(?:JP|CN|HK|TW|KR|TCJP)/i;
+const ARTIST_STOPWORDS = new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "from",
+  "feat",
+  "into",
+  "over",
+  "your",
+  "this",
+  "that",
+  "you",
+  "our",
+]);
 const BILINGUAL_NON_TITLE_RE =
-  /^(?:off\s*vocal|tv\s*size|anime\s*size|short\s*ver\.?|full\s*ver\.?|inst\.?|instrumental|karaoke|live|remix|remaster(?:ed)?|acoustic|demo|cover|edit|radio\s*edit|version|mix|explicit|clean|official\s*(?:audio|video|mv)|mv|pv)$/i;
+  /^(?:(?:off\s*-?\s*vocal|vocal\s*off|less\s*vocal|without\s*vocal|tv\s*-?\s*size|anime\s*-?\s*size|game\s*-?\s*size|short|full|inst\.?|instrumental|karaoke|live|remix|remaster(?:ed)?|acoustic|demo|cover|edit|radio\s*edit|version|mix|explicit|clean|official\s*(?:audio|video|mv)|mv|pv)(?:\s+(?:ver\.?|version|edit|mix|remaster(?:ed)?|\d{4}))*|\d{4}\s+remaster(?:ed)?)$/i;
 
 function normalizeCjkCore(text) {
   return String(text || "")
@@ -781,6 +827,55 @@ function normalizeCjkCore(text) {
     .toLowerCase()
     .replace(CJK_CORE_STRIP_RE, "")
     .trim();
+}
+
+function stripLeadingThe(text) {
+  return String(text || "")
+    .replace(/^the\s+/i, "")
+    .trim();
+}
+
+function collectArtistVariants(rawArtist) {
+  const variants = new Set();
+  const compact = new Set();
+  const add = (val) => {
+    const n = normalizeText(val);
+    if (!n) return;
+    variants.add(n);
+    const noThe = stripLeadingThe(n);
+    if (noThe) variants.add(noThe);
+    const comp = n.replace(/\s+/g, "");
+    if (comp.length >= 4) compact.add(comp);
+    const compNoThe = noThe.replace(/\s+/g, "");
+    if (compNoThe.length >= 4) compact.add(compNoThe);
+  };
+  const str = String(rawArtist || "");
+  add(str);
+  add(primaryArtist(str));
+  for (const part of str.split(/,|&|\b(?:feat\.?|ft\.?|and|x)\b/i)) {
+    add(part);
+  }
+  return { variants, compact };
+}
+
+function artistMatchesTargetSet(trackArtist, targetSet) {
+  if (!targetSet.variants.size) return true;
+  const tv = collectArtistVariants(trackArtist);
+  for (const v of tv.variants) {
+    if (targetSet.variants.has(v)) return true;
+  }
+  for (const c of tv.compact) {
+    if (targetSet.compact.has(c)) return true;
+  }
+  const trackNorm = normalizeText(trackArtist);
+  if (trackNorm && trackNorm.length >= 3) {
+    for (const targetNorm of targetSet.variants) {
+      if (targetNorm.length >= 3 && (trackNorm.includes(targetNorm) || targetNorm.includes(trackNorm))) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export function extractBilingualTitle(rawTitle, rawArtist = "") {
@@ -798,7 +893,7 @@ export function extractBilingualTitle(rawTitle, rawArtist = "") {
     if (!normLatin) return null;
     if (normArtist && (normLatin === normArtist || primaryArtist(l) === primTargetArtist)) return null;
     if (BILINGUAL_NON_TITLE_RE.test(l) || BILINGUAL_NON_TITLE_RE.test(normLatin)) return null;
-    if (PENALTY_TAG_REGEXES.some((re) => re.test(l))) return null;
+    if (PENALTY_TAG_REGEXES.some((re) => re.test(l) || re.test(c))) return null;
     const cjkCore = normalizeCjkCore(c);
     if (!cjkCore) return null;
     return { cjk: c, latin: l, cjkCore };
@@ -817,75 +912,306 @@ export function extractBilingualTitle(rawTitle, rawArtist = "") {
 
 function applyBilingualTitleBridge(tracks, bilingual, targetArtist = "") {
   if (!bilingual || !Array.isArray(tracks) || tracks.length === 0) return tracks;
-  const targetPrimArtist = primaryArtist(targetArtist || bilingual.artist || "");
-  const targetNormArtist = normalizeText(targetArtist || bilingual.artist || "");
+  const targetSet = { variants: new Set(), compact: new Set() };
+  for (const candidateArtist of [targetArtist, bilingual.artist, bilingual.bridgeArtist]) {
+    if (!candidateArtist) continue;
+    const sub = collectArtistVariants(candidateArtist);
+    for (const v of sub.variants) targetSet.variants.add(v);
+    for (const c of sub.compact) targetSet.compact.add(c);
+  }
   return tracks.map((track) => {
     const raw = String(track.title || "").trim();
-    if (!raw || !CJK_CHAR_RE.test(raw) || LATIN_CHAR_RE.test(raw) || /[(\[（【「『\-–—|]/.test(raw)) {
+    if (
+      !raw ||
+      !CJK_CHAR_RE.test(raw) ||
+      LATIN_CHAR_RE.test(raw) ||
+      BRIDGE_FORBIDDEN_PUNCT_RE.test(raw) ||
+      PENALTY_TAG_REGEXES.some((re) => re.test(raw)) ||
+      HARD_PENALTY_TAG_REGEXES.some((re) => re.test(String(track.album || "")))
+    ) {
       return track;
     }
     if (normalizeCjkCore(raw) !== bilingual.cjkCore) return track;
-    if (targetPrimArtist) {
-      const trackPrim = primaryArtist(track.artist);
-      const trackNorm = normalizeText(track.artist);
-      const artistOk =
-        trackPrim === targetPrimArtist ||
-        (targetNormArtist && trackNorm && (trackNorm.includes(targetNormArtist) || targetNormArtist.includes(trackNorm)));
-      if (!artistOk) return track;
-    }
+    if (!artistMatchesTargetSet(track.artist, targetSet)) return track;
     const bridgedArtist =
-      bilingual.bridgeArtist && CJK_CHAR_RE.test(String(track.artist || "")) && !LATIN_CHAR_RE.test(String(track.artist || ""))
+      bilingual.bridgeArtist &&
+      CJK_CHAR_RE.test(String(track.artist || "")) &&
+      !LATIN_CHAR_RE.test(String(track.artist || ""))
         ? bilingual.bridgeArtist
         : track.artist;
     return { ...track, title: `${raw} - ${bilingual.latin}`, artist: bridgedArtist };
   });
 }
 
-function stripArtistFromQuery(query, artist) {
-  const qNorm = normalizeText(query);
-  const aNorm = normalizeText(artist);
+function stripSingleArtistNorm(qNorm, qTokens, aNorm) {
   if (!qNorm || !aNorm || qNorm === aNorm) return "";
   if (qNorm.endsWith(` ${aNorm}`)) return qNorm.slice(0, -(aNorm.length + 1)).trim();
   if (qNorm.startsWith(`${aNorm} `)) return qNorm.slice(aNorm.length + 1).trim();
   const aTokens = aNorm.split(" ").filter(Boolean);
-  const qTokens = qNorm.split(" ").filter(Boolean);
   if (aTokens.length && aTokens.every((t) => qTokens.includes(t))) {
     const aSet = new Set(aTokens);
     const rem = qTokens.filter((t) => !aSet.has(t)).join(" ").trim();
     if (rem) return rem;
   }
+  const aCompact = aNorm.replace(/\s+/g, "");
+  if (aCompact.length >= 4) {
+    if (qTokens.includes(aCompact)) {
+      const rem = qTokens.filter((t) => t !== aCompact).join(" ").trim();
+      if (rem) return rem;
+    }
+    for (let i = 0; i < qTokens.length; i += 1) {
+      let acc = "";
+      for (let j = i; j < qTokens.length && acc.length < aCompact.length; j += 1) {
+        acc += qTokens[j];
+        if (acc === aCompact) {
+          const rem = [...qTokens.slice(0, i), ...qTokens.slice(j + 1)].join(" ").trim();
+          if (rem) return rem;
+        }
+      }
+    }
+  }
   return "";
+}
+
+function stripArtistFromQuery(query, artist) {
+  const qNorm = normalizeText(query);
+  const aNorm = normalizeText(artist);
+  if (!qNorm || !aNorm || qNorm === aNorm) return "";
+  const qTokens = qNorm.split(" ").filter(Boolean);
+  const primArtist = primaryArtist(artist);
+  const candidates = new Set([aNorm, stripLeadingThe(aNorm), primArtist, stripLeadingThe(primArtist)]);
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const stripped = stripSingleArtistNorm(qNorm, qTokens, candidate);
+    if (stripped) return stripped;
+  }
+  return "";
+}
+
+function tokenListMatches(needleTokens, haystackTokens, haystackCompact) {
+  const haySet = new Set(haystackTokens);
+  let hits = 0;
+  for (const t of needleTokens) {
+    if (haySet.has(t) || (t.length >= 4 && haystackCompact.includes(t))) hits += 1;
+  }
+  return hits;
+}
+
+function matchesLatinTitleTokens(latinTitle, normQuery, qTokens, queryArtist) {
+  const titleNorm = normalizeText(latinTitle);
+  if (!titleNorm) return false;
+  const allNorm = normalizeText(`${latinTitle} ${queryArtist || ""}`);
+  const allTokens = tokenize(allNorm);
+  const allCompact = allNorm.replace(/\s+/g, "");
+  const qHits = tokenListMatches(qTokens, allTokens, allCompact);
+  if (qHits / qTokens.length < 0.75) return false;
+
+  const qTitleOnly = queryArtist ? stripArtistFromQuery(normQuery, queryArtist) : "";
+  const targetTitleNorm = qTitleOnly || normQuery;
+  const targetTitleTokens = tokenize(targetTitleNorm);
+  const titleTokens = tokenize(latinTitle);
+  const targetCompact = targetTitleNorm.replace(/\s+/g, "");
+  const titleCompact = titleNorm.replace(/\s+/g, "");
+
+  if (titleTokens.length === 0) {
+    return targetTitleNorm.split(" ").includes(titleNorm);
+  }
+  if (targetTitleTokens.length === 0) {
+    return titleNorm.split(" ").includes(targetTitleNorm);
+  }
+  const titleHits = tokenListMatches(titleTokens, targetTitleTokens, targetCompact);
+  const queryTitleHits = tokenListMatches(targetTitleTokens, titleTokens, titleCompact);
+  return titleHits / titleTokens.length >= 0.75 && queryTitleHits / targetTitleTokens.length >= 0.75;
+}
+
+function hasCleanLatinMatchForArtist(rows, getTitle, getArtist, artist, strippedTokens, wantsVariant, sourceFilter = "") {
+  if (!Array.isArray(rows) || !rows.length || !strippedTokens.length) return false;
+  const targetSet = collectArtistVariants(artist);
+  return rows.some((other) => {
+    if (sourceFilter && other?._source && other._source !== sourceFilter) return false;
+    const oTitle = String(getTitle(other) || "").trim();
+    if (!oTitle || !LATIN_CHAR_RE.test(oTitle) || CJK_CHAR_RE.test(oTitle)) return false;
+    if (!wantsVariant && PENALTY_TAG_REGEXES.some((re) => re.test(oTitle))) return false;
+    if (!artistMatchesTargetSet(getArtist(other), targetSet)) return false;
+    const oTokens = tokenize(oTitle);
+    const oCompact = normalizeText(oTitle).replace(/\s+/g, "");
+    return tokenListMatches(strippedTokens, oTokens, oCompact) === strippedTokens.length;
+  });
+}
+
+function extractCatalogCjkBridge(catalogRows, query) {
+  const qTokens = tokenize(query);
+  if (!Array.isArray(catalogRows) || !catalogRows.length || qTokens.length < 2 || CJK_CHAR_RE.test(query)) {
+    return null;
+  }
+  const qLower = query.toLowerCase();
+  const wantsVariant = PENALTY_TAG_REGEXES.some((re) => re.test(qLower));
+  for (const row of catalogRows) {
+    const rawTitle = String(row?.title || "").trim();
+    const rawArtist = String(row?.artist || "").trim();
+    if (!rawTitle || !rawArtist) continue;
+    if (!CJK_CHAR_RE.test(rawTitle) || LATIN_CHAR_RE.test(rawTitle) || BRIDGE_FORBIDDEN_PUNCT_RE.test(rawTitle)) {
+      continue;
+    }
+    if (CJK_CHAR_RE.test(rawArtist)) continue;
+    if (!wantsVariant && PENALTY_TAG_REGEXES.some((re) => re.test(rawTitle))) {
+      continue;
+    }
+    const stripped = stripArtistFromQuery(query, rawArtist);
+    if (!stripped || !LATIN_CHAR_RE.test(stripped) || CJK_CHAR_RE.test(stripped)) continue;
+    if (
+      hasCleanLatinMatchForArtist(
+        catalogRows,
+        (r) => r?.title,
+        (r) => r?.artist,
+        rawArtist,
+        tokenize(stripped),
+        wantsVariant,
+        row?._source || "",
+      )
+    ) {
+      continue;
+    }
+    const cjkCore = normalizeCjkCore(rawTitle);
+    if (!cjkCore) continue;
+    return { cjk: rawTitle, latin: stripped, cjkCore, artist: rawArtist, bridgeArtist: rawArtist };
+  }
+  return null;
+}
+
+async function lookupDeezerCjkBridge(query, { ctx = null, env = null, edgeCacheEnabled = true } = {}) {
+  const normQ = normalizeText(query);
+  const qTokens = tokenize(query);
+  if (!normQ || qTokens.length < 2 || CJK_CHAR_RE.test(query)) return { bridge: null, failed: false };
+
+  let failed = false;
+  const cacheKey = `deezer-cjk-bridge:v2:${encodeURIComponent(normQ)}`;
+  const bridge = await cached(
+    cacheKey,
+    TTL_SEARCH_FRESH_MS,
+    async () => {
+      const base = getEnvUrl(env, "DEEZER_BASE", DEFAULT_DEEZER_BASE);
+      const searchUrl = `${base}/search?q=${encodeURIComponent(query)}&limit=5`;
+      const [jaRes, enRes] = await Promise.all([
+        fetchJsonWithStatus(searchUrl, 1800, { "accept-language": "ja-JP,ja;q=0.9", "user-agent": BROWSER_UA }),
+        fetchJsonWithStatus(searchUrl, 1800, { "accept-language": "en-US,en;q=0.9", "user-agent": BROWSER_UA }),
+      ]);
+      if (
+        !jaRes.ok ||
+        !enRes.ok ||
+        jaRes.data?.error ||
+        enRes.data?.error ||
+        !Array.isArray(jaRes.data?.data) ||
+        !Array.isArray(enRes.data?.data)
+      ) {
+        failed = true;
+        return null;
+      }
+      const jaRows = jaRes.data.data;
+      const enRows = enRes.data.data;
+      if (!jaRows.length) return null;
+
+      const enById = new Map();
+      for (const row of enRows) {
+        if (row?.id != null) enById.set(String(row.id), row);
+      }
+
+      const qLower = query.toLowerCase();
+      const wantsVariant = PENALTY_TAG_REGEXES.some((re) => re.test(qLower));
+
+      for (let idx = 0; idx < jaRows.length; idx += 1) {
+        const ja = jaRows[idx];
+        const jaTitle = String(ja?.title || "").trim();
+        const jaArtist = String(ja?.artist?.name || "").trim();
+        const isrc = String(ja?.isrc || "").trim();
+        if (!jaTitle || !jaArtist) continue;
+        if (isrc && !EAST_ASIAN_ISRC_RE.test(isrc)) continue;
+        if (!CJK_CHAR_RE.test(jaTitle) || LATIN_CHAR_RE.test(jaTitle) || BRIDGE_FORBIDDEN_PUNCT_RE.test(jaTitle)) {
+          continue;
+        }
+        if (!wantsVariant && PENALTY_TAG_REGEXES.some((re) => re.test(jaTitle))) continue;
+        const cjkCore = normalizeCjkCore(jaTitle);
+        if (!cjkCore) continue;
+
+        const en = enById.get(String(ja.id));
+        const enTitle = String(en?.title || "").trim();
+        const enArtist = String(en?.artist?.name || "").trim();
+
+        if (enTitle && !wantsVariant && PENALTY_TAG_REGEXES.some((re) => re.test(enTitle))) {
+          continue;
+        }
+
+        if (enTitle && LATIN_CHAR_RE.test(enTitle)) {
+          const candidateLatin = CJK_CHAR_RE.test(enTitle) ? extractBilingualTitle(enTitle, enArtist || jaArtist)?.latin || "" : enTitle;
+          if (candidateLatin && matchesLatinTitleTokens(candidateLatin, normQ, qTokens, enArtist || jaArtist)) {
+            return {
+              cjk: jaTitle,
+              latin: candidateLatin,
+              cjkCore,
+              artist: jaArtist,
+              bridgeArtist: !CJK_CHAR_RE.test(jaArtist) ? jaArtist : enArtist || jaArtist,
+            };
+          }
+          continue;
+        }
+
+        if (idx === 0 && !CJK_CHAR_RE.test(jaArtist)) {
+          const stripped = stripArtistFromQuery(query, jaArtist);
+          if (
+            stripped &&
+            LATIN_CHAR_RE.test(stripped) &&
+            !CJK_CHAR_RE.test(stripped) &&
+            !hasCleanLatinMatchForArtist(enRows, (r) => r?.title, (r) => r?.artist?.name, jaArtist, tokenize(stripped), wantsVariant) &&
+            !hasCleanLatinMatchForArtist(jaRows, (r) => r?.title, (r) => r?.artist?.name, jaArtist, tokenize(stripped), wantsVariant)
+          ) {
+            return { cjk: jaTitle, latin: stripped, cjkCore, artist: jaArtist, bridgeArtist: jaArtist };
+          }
+        }
+      }
+      return null;
+    },
+    { ctx, edgeCacheEnabled, shouldCache: (v) => Boolean(v) },
+  );
+  return { bridge, failed };
 }
 
 async function lookupJapaneseBilingualBridge(query, { ctx = null, env = null, edgeCacheEnabled = true } = {}) {
   const normQ = normalizeText(query);
   const qTokens = tokenize(query);
-  if (!normQ || qTokens.length < 2 || CJK_CHAR_RE.test(query)) return null;
+  if (!normQ || qTokens.length < 2 || CJK_CHAR_RE.test(query)) return { bridge: null, failed: false };
 
-  const cacheKey = `itunes-jp-bridge:${encodeURIComponent(normQ)}`;
-  return cached(
+  let failed = false;
+  const cacheKey = `itunes-jp-bridge:v3:${encodeURIComponent(normQ)}`;
+  const bridge = await cached(
     cacheKey,
     TTL_SEARCH_FRESH_MS,
     async () => {
       const base = getEnvUrl(env, "ITUNES_BASE", DEFAULT_ITUNES_BASE);
       const searchUrl = `${base}/search?term=${encodeURIComponent(query)}&entity=song&country=JP&lang=ja_jp&limit=5`;
       const res = await fetchJsonWithStatus(searchUrl, 1800, { "user-agent": BROWSER_UA });
+      if (!res.ok) {
+        failed = true;
+        return null;
+      }
       const rows = Array.isArray(res.data?.results) ? res.data.results : [];
       if (!rows.length) return null;
 
       const qLower = query.toLowerCase();
-      const wantsVariant = /\b(?:off\s*vocal|inst(?:rumental)?|karaoke|anime\s*size|tv\s*size)\b/i.test(qLower);
+      const wantsVariant = PENALTY_TAG_REGEXES.some((re) => re.test(qLower));
       let picked = null;
       for (const row of rows) {
         const rawName = String(row?.trackName || "").trim();
         const rawArtist = String(row?.artistName || "").trim();
-        if (!rawName || !rawArtist || !CJK_CHAR_RE.test(rawName) || LATIN_CHAR_RE.test(rawName)) continue;
-        const nameLower = rawName.toLowerCase();
         if (
-          !wantsVariant &&
-          (/\b(?:off\s*vocal|inst(?:rumental)?|karaoke|anime\s*size|tv\s*size)\b/i.test(nameLower) ||
-            PENALTY_TAG_REGEXES.some((re) => re.test(nameLower)))
+          !rawName ||
+          !rawArtist ||
+          !CJK_CHAR_RE.test(rawName) ||
+          LATIN_CHAR_RE.test(rawName) ||
+          BRIDGE_FORBIDDEN_PUNCT_RE.test(rawName)
         ) {
+          continue;
+        }
+        if (!wantsVariant && PENALTY_TAG_REGEXES.some((re) => re.test(rawName))) {
           continue;
         }
         picked = row;
@@ -898,37 +1224,107 @@ async function lookupJapaneseBilingualBridge(query, { ctx = null, env = null, ed
       const cjkCore = normalizeCjkCore(jpTitle);
       if (!cjkCore) return null;
 
-      // Artist already in Latin and present in query (e.g. "nocturne echo demo synth").
       const stripped = !CJK_CHAR_RE.test(jpArtist) ? stripArtistFromQuery(query, jpArtist) : "";
       if (stripped && LATIN_CHAR_RE.test(stripped) && !CJK_CHAR_RE.test(stripped)) {
+        if (hasCleanLatinMatchForArtist(rows, (r) => r?.trackName, (r) => r?.artistName, jpArtist, tokenize(stripped), wantsVariant)) {
+          return null;
+        }
         return { cjk: jpTitle, latin: stripped, cjkCore, artist: jpArtist, bridgeArtist: jpArtist };
       }
 
-      // JP artist is CJK: verify English title + artist via iTunes US lookup by trackId.
       if (picked.trackId) {
         const usUrl = `${base}/lookup?id=${encodeURIComponent(String(picked.trackId))}&country=US`;
         const usRes = await fetchJsonWithStatus(usUrl, 1500, { "user-agent": BROWSER_UA });
+        if (!usRes.ok) {
+          failed = true;
+          return null;
+        }
         const usRow = Array.isArray(usRes.data?.results) ? usRes.data.results[0] : null;
         const usTitle = String(usRow?.trackName || "").trim();
         const usArtist = String(usRow?.artistName || "").trim();
-        if (usTitle && usArtist && LATIN_CHAR_RE.test(usTitle) && !CJK_CHAR_RE.test(usTitle)) {
-          const usAll = normalizeText(`${usTitle} ${usArtist}`);
-          const hits = qTokens.filter((t) => usAll.includes(t)).length;
-          if (hits / qTokens.length >= 0.75) {
-            return { cjk: jpTitle, latin: usTitle, cjkCore, artist: jpArtist, bridgeArtist: usArtist };
-          }
+        if (
+          usTitle &&
+          usArtist &&
+          LATIN_CHAR_RE.test(usTitle) &&
+          !CJK_CHAR_RE.test(usTitle) &&
+          (wantsVariant || !PENALTY_TAG_REGEXES.some((re) => re.test(usTitle))) &&
+          matchesLatinTitleTokens(usTitle, normQ, qTokens, usArtist)
+        ) {
+          return {
+            cjk: jpTitle,
+            latin: usTitle,
+            cjkCore,
+            artist: jpArtist,
+            bridgeArtist: !CJK_CHAR_RE.test(jpArtist) ? jpArtist : usArtist,
+          };
         }
       }
       return null;
     },
-    { ctx, edgeCacheEnabled, shouldCache: (v) => v !== undefined },
+    { ctx, edgeCacheEnabled, shouldCache: (v) => Boolean(v) },
   );
+  return { bridge, failed };
 }
 
-export function relevanceScore(track, targetTitle, targetArtist, rawQuery) {
+async function lookupCrossScriptBridge(query, opts) {
+  const deezerP = lookupDeezerCjkBridge(query, opts);
+  const itunesP = lookupJapaneseBilingualBridge(query, opts);
+  if (opts?.ctx && typeof opts.ctx.waitUntil === "function") {
+    opts.ctx.waitUntil(Promise.allSettled([deezerP, itunesP]));
+  }
+  return new Promise((resolve) => {
+    let pending = 2;
+    let allFailed = true;
+    let settled = false;
+    const onResult = (res) => {
+      if (settled) return;
+      if (res?.bridge) {
+        settled = true;
+        resolve({ bridge: res.bridge, failed: false });
+        return;
+      }
+      if (!res?.failed) allFailed = false;
+      pending -= 1;
+      if (pending <= 0) {
+        settled = true;
+        resolve({ bridge: null, failed: allFailed });
+      }
+    };
+    deezerP.then(onResult, () => onResult({ bridge: null, failed: true }));
+    itunesP.then(onResult, () => onResult({ bridge: null, failed: true }));
+  });
+}
+
+function scoreArtistMatch(trackArtist, primTrackArtist, candidateArtist) {
+  const normArtist = normalizeText(candidateArtist);
+  if (!normArtist || !trackArtist) return 0;
+  const normCompact = normArtist.replace(/\s+/g, "");
+  const trackCompact = trackArtist.replace(/\s+/g, "");
+  const primCompact = primTrackArtist.replace(/\s+/g, "");
+  if (
+    trackArtist === normArtist ||
+    primTrackArtist === normArtist ||
+    (normCompact.length >= 4 && (trackCompact === normCompact || primCompact === normCompact))
+  ) {
+    return 40;
+  }
+  if (
+    trackArtist.includes(normArtist) ||
+    normArtist.includes(trackArtist) ||
+    (normCompact.length >= 4 && trackCompact.includes(normCompact))
+  ) {
+    return 28;
+  }
+  const aTokens = tokenize(normArtist);
+  const hits = aTokens.filter((t) => trackArtist.includes(t) || (t.length >= 4 && trackCompact.includes(t))).length;
+  return aTokens.length ? Math.round((hits / aTokens.length) * 20) : 0;
+}
+
+export function relevanceScore(track, targetTitle, targetArtist, rawQuery, altArtist = "") {
   const trackTitle = normalizeText(track.title);
   const trackArtist = normalizeText(track.artist);
   const trackAll = `${trackTitle} ${trackArtist}`.trim();
+  const trackAllCompact = trackAll.replace(/\s+/g, "");
 
   let score = 0;
 
@@ -945,25 +1341,19 @@ export function relevanceScore(track, targetTitle, targetArtist, rawQuery) {
     }
   }
 
-  if (targetArtist) {
-    const normArtist = normalizeText(targetArtist);
+  if (targetArtist || altArtist) {
     const primTrackArtist = primaryArtist(track.artist);
-    if (normArtist && trackArtist) {
-      if (trackArtist === normArtist || primTrackArtist === normArtist) score += 40;
-      else if (trackArtist.includes(normArtist) || normArtist.includes(trackArtist)) score += 28;
-      else {
-        const aTokens = tokenize(normArtist);
-        const hits = aTokens.filter((t) => trackArtist.includes(t)).length;
-        if (aTokens.length) score += Math.round((hits / aTokens.length) * 20);
-      }
-    }
+    const primaryScore = targetArtist ? scoreArtistMatch(trackArtist, primTrackArtist, targetArtist) : 0;
+    const altScore = altArtist ? scoreArtistMatch(trackArtist, primTrackArtist, altArtist) : 0;
+    score += Math.max(primaryScore, altScore);
   }
 
   if (!targetTitle && !targetArtist && rawQuery) {
     const normQuery = normalizeText(rawQuery);
+    const normQueryCompact = normQuery.replace(/\s+/g, "");
     const qTokens = tokenize(rawQuery);
     if (qTokens.length && trackAll) {
-      const hits = qTokens.filter((t) => trackAll.includes(t)).length;
+      const hits = qTokens.filter((t) => trackAll.includes(t) || (t.length >= 4 && trackAllCompact.includes(t))).length;
       score += Math.round((hits / qTokens.length) * 70);
       const primTrackArtist = primaryArtist(track.artist);
       const exactArtistTitle =
@@ -971,7 +1361,12 @@ export function relevanceScore(track, targetTitle, targetArtist, rawQuery) {
         (`${primTrackArtist} ${trackTitle}` === normQuery ||
           `${trackTitle} ${primTrackArtist}` === normQuery ||
           `${trackArtist} ${trackTitle}` === normQuery ||
-          `${trackTitle} ${trackArtist}` === normQuery);
+          `${trackTitle} ${trackArtist}` === normQuery ||
+          (normQueryCompact.length >= 6 &&
+            (`${primTrackArtist}${trackTitle}`.replace(/\s+/g, "") === normQueryCompact ||
+              `${trackTitle}${primTrackArtist}`.replace(/\s+/g, "") === normQueryCompact ||
+              `${trackArtist}${trackTitle}`.replace(/\s+/g, "") === normQueryCompact ||
+              `${trackTitle}${trackArtist}`.replace(/\s+/g, "") === normQueryCompact)));
       const titleSepParts = String(track.title || "").split(TITLE_SEPARATOR_RE);
       const hasExplicitArtistInTitle =
         titleSepParts.length >= 2 &&
@@ -998,7 +1393,12 @@ export function relevanceScore(track, targetTitle, targetArtist, rawQuery) {
 
   const qLower = `${rawQuery} ${targetTitle}`.toLowerCase();
   const tLower = `${track.title || ""} ${track.album || ""}`.toLowerCase();
-  for (const re of PENALTY_TAG_REGEXES) {
+  for (const re of HARD_PENALTY_TAG_REGEXES) {
+    if (re.test(tLower) && !re.test(qLower)) {
+      score -= 45;
+    }
+  }
+  for (const re of SOFT_PENALTY_TAG_REGEXES) {
     if (re.test(tLower) && !re.test(qLower)) {
       score -= 22;
     }
@@ -1803,13 +2203,41 @@ export function cleanKuwoArtist(raw) {
     .trim();
 }
 
+const KUWO_VARIANT_PRESERVE_RE =
+  /(?:\b(?:off\s*-?\s*vocal|vocal\s*off|less\s*vocal|without\s*vocal|instrumental|karaoke|backing\s*track|minus\s*one|originally\s+performed\s+by|in\s+the\s+style\s+of|made\s+famous\s+by|tribute\s+to|drumless|a\s*capella|acapella|sped\s+up|slowed|live|bootleg|tv\s*-?\s*size|anime\s*-?\s*size|game\s*-?\s*size|short\s+ver(?:sion)?)\b|(?:^|[^\p{L}\p{N}])inst\.?(?=$|[^\p{L}\p{N}])|伴奏|纯音乐|无人声|消音|翻自|カラオケ|インスト(?:ゥ?ル?メンタル|(?=$|[^\p{Script=Katakana}ー]))|オフ[・\s]?[ボヴ]ーカル|ボーカルオフ|歌なし|ボーカルなし|テレビサイズ|アニメサイズ|ゲームサイズ|ショート\s*(?:サイズ|バージョン|ver\.?)|TV版|动画版)/giu;
+
+function hasVariantTagInText(text, tag) {
+  if (!text || !tag) return false;
+  if (CJK_CHAR_RE.test(tag)) return text.toLowerCase().includes(tag.toLowerCase());
+  const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|[^\\p{L}\\p{N}])${escaped}(?=$|[^\\p{L}\\p{N}])`, "iu").test(text);
+}
+
 export function cleanKuwoTitle(raw) {
-  const decoded = decodeHtmlEntities(raw)
-    .replace(/\s*[-–—]\s*《[^》]*》.*$/u, "")
-    .replace(/\s*（[^）]*(?:TV动画|片尾曲|片头曲|插曲|主题曲|电影|剧场版)[^）]*）\s*$/u, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  return cleanTrackTitle(decoded || decodeHtmlEntities(raw));
+  const full = decodeHtmlEntities(raw);
+  const preservedTags = [];
+  const stripAndPreserve = (text, re) =>
+    text.replace(re, (match) => {
+      // Exclude show/movie titles inside 《...》 when scanning for variant tags like "(Live)" or "(Minus One)".
+      const scanText = match.replace(/《[^》]*》/gu, " ");
+      for (const m of scanText.matchAll(KUWO_VARIANT_PRESERVE_RE)) {
+        const cleanedTag = m[0].replace(/^[^\p{L}\p{N}]+/u, "").trim();
+        if (cleanedTag) preservedTags.push(cleanedTag);
+      }
+      return "";
+    });
+  let stripped = stripAndPreserve(full, /\s*[-–—]\s*《[^》]*》.*$/u);
+  stripped = stripAndPreserve(
+    stripped,
+    /\s*[（(][^）)]*(?:TV动画|片尾曲|片头曲|插曲|主题曲|电影|剧场版)[^）)]*[）)]\s*$/u,
+  );
+  let decoded = stripped.replace(/\s+/g, " ").trim() || full;
+  for (const tag of preservedTags) {
+    if (!hasVariantTagInText(decoded, tag)) {
+      decoded = `${decoded} (${tag})`;
+    }
+  }
+  return cleanTrackTitle(decoded);
 }
 
 // Convert Kuwo's single-quoted JS-style pseudo-JSON to strict JSON without eval.
@@ -1921,7 +2349,7 @@ async function searchKuwo(q, ctx = null, { ignoreCircuit = false, env = null } =
       url,
       {
         headers: { "user-agent": BROWSER_UA },
-        signal: AbortSignal.timeout(2400),
+        signal: AbortSignal.timeout(3200),
       },
       fetch,
       3,
@@ -1948,14 +2376,16 @@ async function searchKuwo(q, ctx = null, { ignoreCircuit = false, env = null } =
     const dcId = String(item.DC_TARGETID || "").trim();
     const rid = String(item.MUSICRID || "").replace(/^MUSIC_/i, "").trim();
     const rawId = dcId && dcId !== "0" ? dcId : rid;
-    if (!rawId || !item.NAME) continue;
+    // Prefer SONGNAME over NAME: Kuwo strips take markers like "(Off Vocal)" / "(Anime Size)" from NAME!
+    const rawName = String(item.SONGNAME || item.NAME || "").trim();
+    if (!rawId || !rawName) continue;
     const formats = String(item.FORMATS || "");
     const minfo = String(item.MINFO || "");
     const hasFlac = /\b(?:AL|HIR|EX)?FLAC\b/i.test(formats) || /format:flac/i.test(minfo);
     // Kuwo resolver targets lossless FLAC only; skip MP3-only rows so they don't 404 on /stream.
     if (!hasFlac) continue;
 
-    const title = cleanKuwoTitle(item.NAME);
+    const title = cleanKuwoTitle(rawName);
     if (!title) continue;
     const artist = cleanKuwoArtist(item.ARTIST || "Kuwo");
     const album = decodeHtmlEntities(item.ALBUM || "");
@@ -3192,6 +3622,7 @@ export function rankAndFilterTracks(
     q = "",
     title = "",
     artist = "",
+    altArtist = "",
     preferFastCd = true,
     speedOf = getSourceScore,
   } = {},
@@ -3315,7 +3746,7 @@ export function rankAndFilterTracks(
           }
         }
       }
-      const rawRel = relevanceScore(track, title, artist, q);
+      const rawRel = relevanceScore(track, title, artist, q, altArtist);
       const rel = isConcatenatedTitle && rawRel > 0 ? Math.max(1, rawRel - 25) : rawRel;
       const relBand = Math.floor(rel / 20);
       const speedMs = speedOf(track._source || "");
@@ -4144,13 +4575,15 @@ export default {
       const titleKey = encodeURIComponent(title.toLowerCase());
       const artistKey = encodeURIComponent(artist.toLowerCase());
       const modeTag = `${preferFastCd ? "cd" : "hr"}-${strictOnly ? "st" : "hq"}`;
-      const searchCacheKey = `search:v5:${modeTag}:${key}:${titleKey}:${artistKey}`;
-      const emptyCacheKey = `search-empty:v5:${modeTag}:${key}:${titleKey}:${artistKey}`;
+      const searchCacheKey = `search:v10:${modeTag}:${key}:${titleKey}:${artistKey}`;
+      const emptyCacheKey = `search-empty:v10:${modeTag}:${key}:${titleKey}:${artistKey}`;
 
       if (getL1(emptyCacheKey) === true) {
         return json({ tracks: [] });
       }
 
+      let skipSearchCache = false;
+      let didFastCutoff = false;
       const tracks = await cachedSwr(
         searchCacheKey,
         TTL_SEARCH_FRESH_MS,
@@ -4163,7 +4596,7 @@ export default {
             { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
           );
           const kwPromise = cached(
-            `kw:${cjkKey}`,
+            `kw:v4:${cjkKey}`,
             TTL_SEARCH_FRESH_MS,
             () => safeList(() => searchKuwo(cjkQuery, ctx, { env })),
             { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
@@ -4206,82 +4639,258 @@ export default {
             isCircuitOpen("mono") ||
             (pmEnabled && isCircuitOpen("pm"));
 
-          // Wait for gd and mono in parallel so durations and fast primary results are always ready.
-          let [gd, mono] = await Promise.all([gdPromise, monoPromise]);
+          // Wait for fast primary gd first; once gd has hits, cap slower/degraded sources so a hung
+          // mono/pm upstream never adds 2.6s to every cold search (slower sources backfill via waitUntil).
+          let gd = await gdPromise;
+          let mono = [];
           let kw = [];
           let pm = [];
           let archive = [];
           let fastCutoffUsed = false;
 
-          const hasDurationHit =
-            mono.some((t) => t.duration > 0) || gd.some((t) => t.duration > 0);
-          if (gd.length + mono.length > 0) {
+          if (gd.length > 0) {
             fastCutoffUsed = true;
-            // Give independent kw (1600ms) and optional pm (1800ms) enough time to join failover chains.
+            const monoGraceMs = !isCircuitOpen("mono") ? 1100 : SLOW_SOURCE_GRACE_MS;
             const kwGraceMs = !isCircuitOpen("kw") ? 1600 : SLOW_SOURCE_GRACE_MS;
             const pmGraceMs = pmEnabled && !isCircuitOpen("pm") ? 1800 : SLOW_SOURCE_GRACE_MS;
-            const iaGraceMs = hasDurationHit ? SLOW_SOURCE_GRACE_MS : 1200;
-            [kw, pm, archive] = await Promise.all([
+            const iaGraceMs = gd.some((t) => t.duration > 0) ? SLOW_SOURCE_GRACE_MS : 1200;
+            [mono, kw, pm, archive] = await Promise.all([
+              raceWithTimeout(monoPromise, monoGraceMs, []),
               raceWithTimeout(kwPromise, kwGraceMs, []),
               raceWithTimeout(pmPromise, pmGraceMs, []),
               raceWithTimeout(archivePromise, iaGraceMs, []),
             ]);
           } else {
-            [kw, pm, archive] = await Promise.all([kwPromise, pmPromise, archivePromise]);
+            [mono, kw, pm, archive] = await Promise.all([monoPromise, kwPromise, pmPromise, archivePromise]);
           }
 
           let initialRanked = rankAll(gd, kw, mono, pm, archive);
+          if (fastCutoffUsed && initialRanked.length === 0) {
+            fastCutoffUsed = false;
+            [mono, kw, pm, archive] = await Promise.all([monoPromise, kwPromise, pmPromise, archivePromise]);
+            initialRanked = rankAll(gd, kw, mono, pm, archive);
+          }
 
           // Cross-script fallback for clients that only send Latin `q` (no `title`/`artist` params):
-          // if the normal Latin search found no full-token match (top rel < 70), resolve the native
-          // CJK title via iTunes JP and query Asian catalogs (gd, kw, pm) in CJK.
+          // trigger when direct FLAC CDNs (gd/kw) lack a full-length high-relevance match, or when
+          // the best direct hit is only a bracketed subtitle/cover (rel < 85).
+          const directRows = [...gd, ...kw];
+          let topDirectRel = 0;
+          let topDirectHasFullLength = false;
+          let bestDirectRow = null;
+          for (const row of directRows) {
+            const rel = relevanceScore(row, title, artist, effectiveQuery);
+            const dur = Number(row.duration) || 0;
+            const isFull = dur === 0 || dur >= 120;
+            if (
+              rel > topDirectRel ||
+              (rel === topDirectRel && bestDirectRow && isFull && (Number(bestDirectRow.duration) || 0) > 0 && Number(bestDirectRow.duration) < 120)
+            ) {
+              topDirectRel = rel;
+              bestDirectRow = row;
+            }
+            if (rel >= 70 && isFull) {
+              topDirectHasFullLength = true;
+            }
+          }
           const topInitialRel = initialRanked.length
             ? relevanceScore(initialRanked[0], title, artist, effectiveQuery)
             : 0;
-          if (!bilingual && !CJK_CHAR_RE.test(effectiveQuery) && topInitialRel < 70) {
-            const jpBridge = await lookupJapaneseBilingualBridge(effectiveQuery, {
-              ctx,
-              env,
-              edgeCacheEnabled,
-            });
+          const normEffQuery = normalizeText(effectiveQuery);
+          const normEffCompact = normEffQuery.replace(/\s+/g, "");
+          const effQueryTokens = tokenize(effectiveQuery);
+          const effQueryTokenSet = new Set(effQueryTokens);
+          const bestDirectTitle = bestDirectRow ? String(bestDirectRow.title || "").trim() : "";
+          const bestDirectHasSubtitle =
+            Boolean(bestDirectTitle) &&
+            BRIDGE_FORBIDDEN_PUNCT_RE.test(bestDirectTitle) &&
+            normalizeText(bestDirectTitle) !== normEffQuery;
+          const bestDirectArtistTokens = bestDirectRow
+            ? tokenize(bestDirectRow.artist).filter((t) => !ARTIST_STOPWORDS.has(t))
+            : [];
+          const bestDirectArtistInQuery =
+            bestDirectArtistTokens.length > 0 &&
+            bestDirectArtistTokens.some(
+              (t) => effQueryTokenSet.has(t) || (t.length >= 4 && normEffCompact.includes(t)),
+            );
+          const qTokenCount = effQueryTokens.length;
+          const isDirectSubtitleOrCoverCandidate =
+            !title &&
+            !artist &&
+            qTokenCount >= 2 &&
+            topDirectRel < 85 &&
+            bestDirectHasSubtitle &&
+            (!bestDirectArtistInQuery || qTokenCount <= 3);
+          const isShortDirectOnly = !title && !artist && topDirectRel >= 70 && !topDirectHasFullLength;
+          const wantsCrossScriptBridge =
+            !bilingual &&
+            !CJK_CHAR_RE.test(effectiveQuery) &&
+            (topDirectRel < 70 || isDirectSubtitleOrCoverCandidate || isShortDirectOnly);
+
+          if (wantsCrossScriptBridge) {
+            let settledKw = kw;
+            let settledPm = pm;
+            let bridgeTransportFailed = false;
+            let jpBridge = extractCatalogCjkBridge([...settledKw.slice(0, 5), ...settledPm.slice(0, 3)], effectiveQuery);
+            if (!jpBridge) {
+              const needKwWait = settledKw.length === 0;
+              const needPmWait = pmEnabled && settledPm.length === 0;
+              const kwWaitPromise = needKwWait
+                ? topDirectRel < 70 && isCircuitOpen("kw")
+                  ? raceWithTimeout(
+                      safeList(() => searchKuwo(effectiveQuery, ctx, { ignoreCircuit: true, env })),
+                      2000,
+                      [],
+                    )
+                  : fastCutoffUsed
+                    ? raceWithTimeout(kwPromise, 2000, [])
+                    : []
+                : settledKw;
+              const pmWaitPromise = needPmWait && fastCutoffUsed ? raceWithTimeout(pmPromise, 1600, []) : settledPm;
+              const [fullKw, fullPm, metaRes] = await Promise.all([
+                kwWaitPromise,
+                pmWaitPromise,
+                lookupCrossScriptBridge(effectiveQuery, { ctx, env, edgeCacheEnabled }),
+              ]);
+              if (Array.isArray(fullKw) && fullKw.length) settledKw = fullKw;
+              if (Array.isArray(fullPm) && fullPm.length) settledPm = fullPm;
+              bridgeTransportFailed = Boolean(metaRes?.failed);
+              jpBridge =
+                extractCatalogCjkBridge([...settledKw.slice(0, 5), ...settledPm.slice(0, 3)], effectiveQuery) ||
+                metaRes?.bridge ||
+                null;
+            }
+
+            // When direct CDNs (gd/kw) already found a full-length rel >= 70 hit, only bridge if
+            // the resolved artist is absent from those hits (prevents overriding Western songs with subtitles).
+            if (jpBridge && topDirectRel >= 70 && topDirectHasFullLength) {
+              const bridgeArtistSet = { variants: new Set(), compact: new Set() };
+              for (const candidateArtist of [jpBridge.artist, jpBridge.bridgeArtist]) {
+                if (!candidateArtist) continue;
+                const sub = collectArtistVariants(candidateArtist);
+                for (const v of sub.variants) bridgeArtistSet.variants.add(v);
+                for (const c of sub.compact) bridgeArtistSet.compact.add(c);
+              }
+              const artistAlreadyPresent = directRows.some((row) => {
+                const dur = Number(row.duration) || 0;
+                if (dur > 0 && dur < 120) return false;
+                if (relevanceScore(row, title, artist, effectiveQuery) < 70) return false;
+                return artistMatchesTargetSet(row.artist, bridgeArtistSet);
+              });
+              if (artistAlreadyPresent) jpBridge = null;
+            }
+
+            let bridgeSucceeded = false;
             if (jpBridge) {
               const bridgeQuery = cleanSearchQuery(`${jpBridge.cjk} ${jpBridge.artist}`).slice(0, MAX_QUERY_LENGTH);
               const bridgeKey = encodeURIComponent(bridgeQuery.toLowerCase());
+              const bGdPromise = cached(
+                `gd:${bridgeKey}`,
+                TTL_SEARCH_FRESH_MS,
+                () => safeList(() => searchGdNetease(bridgeQuery, ctx, { env })),
+                { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
+              );
+              const bKwPromise = cached(
+                `kw:v4:${bridgeKey}`,
+                TTL_SEARCH_FRESH_MS,
+                () => safeList(() => searchKuwo(bridgeQuery, ctx, { env })),
+                { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
+              );
+              const bPmPromise = pmEnabled
+                ? cached(
+                    `pm:${modeTag}:${bridgeKey}`,
+                    TTL_SEARCH_FRESH_MS,
+                    () => safeList(() => searchPencari(bridgeQuery, { preferFastCd, strictOnly, env }, ctx)),
+                    { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
+                  )
+                : Promise.resolve([]);
+
+              const settledKwHasCjk = settledKw.some((t) => normalizeCjkCore(t.title) === jpBridge.cjkCore);
+              const settledPmHasCjk = settledPm.some((t) => normalizeCjkCore(t.title) === jpBridge.cjkCore);
+              const settledKwCjk = settledKwHasCjk ? settledKw : [];
+              const settledPmCjk = settledPmHasCjk ? settledPm : [];
               const [bGd, bKw, bPm] = await Promise.all([
-                cached(
-                  `gd:${bridgeKey}`,
-                  TTL_SEARCH_FRESH_MS,
-                  () => safeList(() => searchGdNetease(bridgeQuery, ctx, { env })),
-                  { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
-                ),
-                cached(
-                  `kw:${bridgeKey}`,
-                  TTL_SEARCH_FRESH_MS,
-                  () => safeList(() => searchKuwo(bridgeQuery, ctx, { env })),
-                  { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
-                ),
-                pmEnabled
-                  ? cached(
-                      `pm:${modeTag}:${bridgeKey}`,
-                      TTL_SEARCH_FRESH_MS,
-                      () => safeList(() => searchPencari(bridgeQuery, { preferFastCd, strictOnly, env }, ctx)),
-                      { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
-                    )
-                  : [],
+                raceWithTimeout(bGdPromise, 2200, []),
+                raceWithTimeout(bKwPromise, settledKwHasCjk ? 1200 : 2200, []),
+                raceWithTimeout(bPmPromise, 1200, []),
               ]);
-              if (bGd.length + bKw.length + bPm.length > 0) {
-                fastCutoffUsed = false;
-                initialRanked = applyBilingualTitleBridge(
-                  rankAndFilterTracks([...bGd, ...bKw, ...bPm, ...mono, ...archive], {
-                    q: bridgeQuery,
-                    title: `${jpBridge.cjk} - ${jpBridge.latin}`,
-                    artist: jpBridge.artist,
-                    preferFastCd,
-                  }),
+              const mergedKw = bKw.length ? bKw : settledKwCjk;
+              const mergedPm = bPm.length ? bPm : settledPmCjk;
+              const altBridgeArtist =
+                jpBridge.bridgeArtist && jpBridge.bridgeArtist !== jpBridge.artist ? jpBridge.bridgeArtist : "";
+              const wave1Retained = [
+                ...(topDirectRel >= 70 && topDirectHasFullLength ? gd : []),
+                ...(topInitialRel >= 70 ? pm : []),
+              ];
+              const bridgedSuffix = ` - ${jpBridge.latin}`;
+              const hasValidBridgedHit = (rows) =>
+                rows.some((t) => {
+                  const raw = String(t.title || "").trim();
+                  if (
+                    !raw ||
+                    !raw.endsWith(bridgedSuffix) ||
+                    PENALTY_TAG_REGEXES.some((re) => re.test(raw)) ||
+                    HARD_PENALTY_TAG_REGEXES.some((re) => re.test(String(t.album || "")))
+                  ) {
+                    return false;
+                  }
+                  return normalizeCjkCore(raw.slice(0, -bridgedSuffix.length)) === jpBridge.cjkCore;
+                });
+              const rankBridged = (gdRows, kwRows, pmRows) => {
+                // Bridge BEFORE ranking so mixed-script artist credits unify into shared songKeys
+                // (enabling gd<->kw fb chains) and exact bridged titles outrank retained Wave 1 cuts.
+                const bridgedWave2 = applyBilingualTitleBridge(
+                  [...gdRows, ...kwRows, ...pmRows],
                   jpBridge,
                   jpBridge.artist,
                 );
+                return rankAndFilterTracks([...bridgedWave2, ...wave1Retained, ...mono, ...archive], {
+                  q: bridgeQuery,
+                  title: `${jpBridge.cjk} - ${jpBridge.latin}`,
+                  artist: jpBridge.artist,
+                  altArtist: altBridgeArtist,
+                  preferFastCd,
+                });
+              };
+              if (bGd.length + mergedKw.length + mergedPm.length > 0) {
+                const bridgedRanked = rankBridged(bGd, mergedKw, mergedPm);
+                if (bridgedRanked.length > 0 && hasValidBridgedHit(bridgedRanked)) {
+                  bridgeSucceeded = true;
+                  fastCutoffUsed = false;
+                  initialRanked = bridgedRanked;
+                  // Backfill slower bridged sources (e.g. gd/kw/pm) into cache once they finish.
+                  if (ctx && typeof ctx.waitUntil === "function") {
+                    ctx.waitUntil(
+                      Promise.all([bGdPromise, bKwPromise, bPmPromise])
+                        .then(([fullBGd, fullBKw, fullBPm]) => {
+                          const finalKw = fullBKw.length ? fullBKw : settledKwCjk;
+                          const finalPm = fullBPm.length ? fullBPm : settledPmCjk;
+                          const gainedSource =
+                            fullBGd.length > bGd.length ||
+                            (bKw.length === 0 && fullBKw.length > 0) ||
+                            (bPm.length === 0 && fullBPm.length > 0);
+                          if (gainedSource) {
+                            const enriched = rankBridged(fullBGd, finalKw, finalPm);
+                            if (enriched.length > 0 && hasValidBridgedHit(enriched)) {
+                              deleteL1(emptyCacheKey);
+                              const envObj = { v: enriched, at: Date.now(), backfill: true };
+                              setL1(searchCacheKey, envObj, TTL_SEARCH_STALE_MS);
+                              if (edgeCacheEnabled) {
+                                putEdgeCache(searchCacheKey, envObj, TTL_SEARCH_STALE_MS, ctx);
+                              }
+                            }
+                          }
+                        })
+                        .catch(() => {}),
+                    );
+                  }
+                }
               }
+            }
+            // Never poison search/empty caches when bridging failed on low-relevance hits, transient bridge errors, or Wave-2 misses.
+            if (!bridgeSucceeded && (topInitialRel < 70 || bridgeTransportFailed || Boolean(jpBridge))) {
+              skipSearchCache = true;
+              fastCutoffUsed = false;
             }
           }
 
@@ -4306,6 +4915,7 @@ export default {
 
           // Backfill complete results (with artwork, duration, and cross-source fb chains)
           // into L1/L2 once slower sources settle so incomplete fast-race results don't stick!
+          didFastCutoff = fastCutoffUsed;
           if (fastCutoffUsed && ctx && typeof ctx.waitUntil === "function") {
             ctx.waitUntil(
               Promise.all([gdPromise, kwPromise, monoPromise, pmPromise, archivePromise])
@@ -4315,6 +4925,7 @@ export default {
                   if (fullCount > initCount) {
                     const enriched = rankAll(fullGd, fullKw, fullMono, fullPm, fullIa);
                     if (enriched.length > 0) {
+                      deleteL1(emptyCacheKey);
                       const envObj = { v: enriched, at: Date.now(), backfill: true };
                       setL1(searchCacheKey, envObj, TTL_SEARCH_STALE_MS);
                       if (edgeCacheEnabled) {
@@ -4329,7 +4940,7 @@ export default {
 
           return initialRanked;
         },
-        { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
+        { ctx, edgeCacheEnabled, shouldCache: (rows) => !skipSearchCache && Array.isArray(rows) && rows.length > 0 },
       );
 
       const anySourceDegraded =
@@ -4338,7 +4949,7 @@ export default {
         isCircuitOpen("mono") ||
         (Boolean(getPencariBase(env)) && isCircuitOpen("pm"));
       if (tracks.length === 0) {
-        if (!anySourceDegraded) {
+        if (!anySourceDegraded && !skipSearchCache && !didFastCutoff) {
           setL1(emptyCacheKey, true, TTL_EMPTY_SEARCH_MS);
         }
       } else {

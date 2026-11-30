@@ -19,4 +19,5 @@
 # GD_BASE=https://music-api.gdstudio.xyz/api.php
 # KUWO_SEARCH_URL=https://search.kuwo.cn/r.s
 # ARCHIVE_BASE=https://archive.org
+# DEEZER_BASE=https://api.deezer.com
 # ITUNES_BASE=https://itunes.apple.com
