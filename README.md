@@ -1,13 +1,59 @@
-# Lossless FLAC (BitChord Addon `v1.1.2`)
+<div align="center">
 
-A self-hosted Cloudflare Worker addon for **BitChord** that finds and streams **Lossless FLAC** audio across multiple third-party sources with automatic failover, reliable seeking/resuming, and a strict `.flac` only mode.
+# Lossless FLAC Addon for BitChord
 
-## Install & Setup
+**Self-hosted Cloudflare Worker for fast, verified 16-bit and 24-bit Lossless FLAC streaming on BitChord.**
 
-### 1. Deploy your own Worker
+[![CI](https://github.com/Unknown2077/bitchord-flac-addon/actions/workflows/ci.yml/badge.svg)](https://github.com/Unknown2077/bitchord-flac-addon/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/tag/Unknown2077/bitchord-flac-addon?label=version&style=flat-square&color=blue)](https://github.com/Unknown2077/bitchord-flac-addon/releases)
+[![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-F38020?style=flat-square&logo=cloudflareworkers&logoColor=white)](https://workers.cloudflare.com/)
+[![Node.js](https://img.shields.io/badge/Node.js-22%2B-339933?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg?style=flat-square)](LICENSE)
+[![GitHub Stars](https://img.shields.io/github/stars/Unknown2077/bitchord-flac-addon?style=flat-square&logo=github)](https://github.com/Unknown2077/bitchord-flac-addon/stargazers)
 
-1. Create a free [Cloudflare account](https://dash.cloudflare.com/sign-up) first (required before running `wrangler login`) and make sure [Node.js 22+](https://nodejs.org/) is installed.
-2. Clone, log in, and deploy:
+[Quick Start](#quick-start) · [Features](#features) · [Sources](#sources) · [Architecture](#architecture) · [Configuration](#configuration) · [API](#api-endpoints)
+
+</div>
+
+---
+
+> [!TIP]
+> **No fork needed to self-host.** Clone directly and update anytime with `git pull && npm run deploy` so you never fall behind on upstream resolver fixes. If this addon works well for you, consider giving it a **Star** to bookmark updates and help other BitChord users find it.
+
+---
+
+## Features
+
+- **Verified Lossless FLAC Playback:** Probes binary `fLaC` `STREAMINFO` headers (sample rate, bit depth, channels, and actual duration) before serving playback, with a strict native `.flac`-only mode.
+- **Multi-Source Failover & Speed Routing:** Live EWMA latency tracking and half-open circuit breakers route requests to the fastest healthy catalog while embedding duration-safe fallback chains (within 3 seconds of runtime).
+- **Canonical Studio Matching:** Matches exact `artist + title` pairs, demotes concatenated `"Artist - Title"` uploads, preserves Kuwo `SONGNAME` take markers, and penalizes Off-Vocal, Instrumental, Karaoke, Tribute, and TV-size cuts unless explicitly requested.
+- **Cross-Script CJK Bridging:** Automatically resolves romanized or translated queries to native CJK catalog releases for both `q+title+artist` and `q`-only BitChord clients, unifying mixed-script artist credits into shared failover chains.
+- **Zero-Dependency Edge Runtime:** Runs on Cloudflare Workers Free tier with no paid bindings, optional `ADDON_SECRET` route locking, and zero audio files hosted on your Worker.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Client["BitChord Client"] --> Search["GET /search"]
+    Search --> Wave1["Parallel Catalog Search (NetEase, Kuwo, Monochrome, Archive, PM)"]
+    Wave1 --> Bridge{"Direct CDN Miss or Short Cut?"}
+    Bridge -- "Yes (Latin Query)" --> Meta["Cross-Script Metadata Bridge (Deezer JA+EN / iTunes JP+US)"]
+    Meta --> Wave2["Targeted CJK Catalog Lookup"]
+    Wave2 --> Rank["Studio Ranking & Duration-Safe Failover Chains"]
+    Bridge -- "No" --> Rank
+    Rank --> Client
+    Client --> Stream["GET /stream/{id}"]
+    Stream --> Probe["Resolve Pool & Verify Binary fLaC STREAMINFO"]
+    Probe -- "Verified" --> Audio["Direct Lossless FLAC Stream"]
+    Probe -- "Miss / Drift" --> Failover["Automatic Embedded Fallback Chain"]
+    Failover --> Probe
+```
+
+## Quick Start
+
+### 1. Deploy Your Own Worker
+
+Requires a free [Cloudflare account](https://dash.cloudflare.com/sign-up) and [Node.js 22+](https://nodejs.org/).
 
 ```bash
 git clone https://github.com/Unknown2077/bitchord-flac-addon.git
@@ -17,7 +63,8 @@ npx wrangler login
 npm run deploy
 ```
 
-Wrangler will print your live Worker URL (for example):
+Wrangler prints your live Worker URL:
+
 ```text
 https://flac-unknown2077.your-subdomain.workers.dev
 ```
@@ -29,65 +76,92 @@ https://flac-unknown2077.your-subdomain.workers.dev
    ```text
    https://flac-unknown2077.your-subdomain.workers.dev/manifest.json
    ```
-   *(If you configured `ADDON_SECRET`, use `https://flac-unknown2077.your-subdomain.workers.dev/YOUR_SECRET/manifest.json`.)*
-3. Pick your preferred quality in BitChord's addon settings:
-   - **Fast 16-bit FLAC (HQ Fallback)** *(default)*: fastest CD-quality lossless, falls back to 320 kbps HQ if unavailable.
-   - **Hi-Res 24-bit FLAC (HQ Fallback)**: prefers 24-bit / high-sample-rate FLAC when available.
-   - **Strict FLAC Only**: serves only verified native `.flac` files (`audio/flac`).
+   *(If `ADDON_SECRET` is configured, use `https://flac-unknown2077.your-subdomain.workers.dev/YOUR_SECRET/manifest.json`.)*
+3. Choose a quality mode in BitChord's addon settings:
+
+| Mode | Setting Value | Behavior |
+| --- | --- | --- |
+| **Fast 16-bit FLAC (HQ Fallback)** *(default)* | `lossless` | Fastest CD-quality 16-bit FLAC; falls back to 320 kbps HQ only if lossless is unavailable. |
+| **Hi-Res 24-bit FLAC (HQ Fallback)** | `hires` | Prefers 24-bit / high-sample-rate FLAC when available, with 16-bit FLAC and HQ fallback. |
+| **Strict FLAC Only** | `strict` | Serves only verified native `.flac` files (`audio/flac`); never falls back to lossy audio. |
+
+### 3. Updating Later
+
+Upstream resolvers change periodically. Because you cloned instead of forking, updating is one command:
+
+```bash
+git pull && npm run deploy
+```
 
 ## Sources
 
 ### Audio Catalogs
-Enabled out of the box (routed automatically by live speed and health):
 
-- **NetEase**: metadata, artwork, and 16-bit / 24-bit Hi-Res FLAC via a multi-host resolver pool.
-- **Kuwo**: independent 16-bit and 24-bit FLAC catalog with direct CDN streaming, resolver failover, and `SONGNAME` take-marker preservation.
-- **Monochrome**: 16-bit and 24-bit FLAC catalog.
-- **Internet Archive**: direct FLAC for archived albums, classics, and live recordings.
-- **PencariMusic** *(optional)*: extra FLAC fallback with self-healing Range proxy when `PENCARI_BASE` is configured.
+Enabled out of the box and routed automatically by live latency and health:
 
-### Cross-Script Metadata Bridges *(metadata only, no audio streamed)*
-Used only as a fallback when Latin-only queries miss native CJK studio releases on direct CDNs:
+| Source | Lossless Tiers | Delivery | Notes |
+| --- | --- | --- | --- |
+| **NetEase** | 16-bit / 24-bit FLAC | Direct CDN | Metadata, artwork, and multi-host non-CF resolver failover pool. |
+| **Kuwo** | 16-bit / 24-bit FLAC | Direct CDN | Independent catalog with resolver failover and `SONGNAME` take-marker preservation. |
+| **Monochrome** | 16-bit / 24-bit FLAC | Direct Stream | Secondary lossless catalog with automatic rate-limit isolation. |
+| **Internet Archive** | 16-bit / 24-bit FLAC | Direct CDN | Archived albums, public-domain classics, and live recordings. |
+| **PencariMusic** *(optional)* | 16-bit / 24-bit FLAC | Self-healing Range Proxy | Enabled only when `PENCARI_BASE` is set. |
 
-- **Deezer**: parallel `ja-JP` / `en-US` title and artist lookup with East-Asian ISRC verification.
-- **iTunes**: JP/US metadata lookup fallback for cross-script title matching.
+### Cross-Script Metadata Bridges *(Metadata Only)*
 
-## Search Ranking & Failover
+Used strictly as a fallback when Latin-only queries miss native CJK studio releases on direct CDNs. **No audio is streamed from these services.**
 
-- **Canonical studio matching**: single-query searches match exact `artist + title` combinations, demote concatenated `"Artist - Title"` / self-mirroring uploads when a canonical sibling exists, penalize Off-Vocal / Instrumental / Karaoke / TV-size takes unless requested, and prefer tracks corroborated across multiple sources over single-source outlier cuts.
-- **Cross-script CJK bridging**: resolves romanized or translated queries to native CJK catalog entries for both `q+title+artist` and `q`-only BitChord clients, unifying mixed-script artist credits into shared failover chains.
-- **Duration-safe failover**: cross-source fallback chains only link recordings within 3 seconds of the same runtime, and `/stream` verifies native FLAC `STREAMINFO` headers (sample rate, bit depth, and actual duration) before serving playback.
-- **Live speed & health routing**: EWMA latency tracking and half-open circuit breakers route requests to the fastest healthy source while ignoring normal catalog misses.
-
-## Optional Configuration
-
-For local testing (`npm run dev`), copy [.dev.vars.example](.dev.vars.example) to `.dev.vars`.
-For production, set secrets with `npx wrangler secret put KEY`:
-
-| Variable | Purpose |
+| Provider | Role |
 | --- | --- |
-| `ADDON_SECRET` | Locks all routes behind `/YOUR_SECRET/...` so only you can use your Worker. |
-| `PENCARI_BASE` | Optional PencariMusic API base URL (disabled when unset). |
-| `MONO_BASE`, `GD_BASE`, `NETEASE_SEARCH_URL`, `KUWO_SEARCH_URL`, `ARCHIVE_BASE` | Optional catalog and primary upstream URL overrides. |
-| `DEEZER_BASE`, `ITUNES_BASE` | Optional cross-script metadata bridge URL overrides. |
-| `NETEASE_ZDDYR_BASE`, `NETEASE_BILEIZHEN_BASE`, `NETEASE_KANGQI_BASE`, `WWWWEB_BASE`, `NETEASE_YUTANG_BASE` | Optional NetEase and Kuwo resolver pool URL overrides (defaults in [.dev.vars.example](.dev.vars.example)). |
+| **Deezer** | Parallel `ja-JP` / `en-US` title and artist lookup with East-Asian ISRC verification. |
+| **iTunes** | JP/US metadata lookup fallback for cross-script title resolution. |
 
-> **Tip:** Self-host your own Worker instead of sharing a public `*.workers.dev` URL so you don't hit Cloudflare's free daily limit or upstream per-IP rate limits. Connecting a custom domain also enables Cloudflare edge caching.
+## Configuration
+
+Copy [.dev.vars.example](.dev.vars.example) to `.dev.vars` for local development (`npm run dev`), or configure production secrets via `npx wrangler secret put <KEY>`.
+
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `ADDON_SECRET` | No | Locks all routes behind `/YOUR_SECRET/...` so only you can access your Worker. |
+| `PENCARI_BASE` | No | Enables the optional PencariMusic fallback source and self-healing Range proxy. |
+
+<details>
+<summary><strong>Advanced upstream, bridge, and resolver URL overrides</strong></summary>
+
+All defaults are documented in [.dev.vars.example](.dev.vars.example).
+
+| Variable(s) | Purpose |
+| --- | --- |
+| `MONO_BASE`, `GD_BASE`, `NETEASE_SEARCH_URL`, `KUWO_SEARCH_URL`, `ARCHIVE_BASE` | Override primary catalog search or stream upstream URLs. |
+| `DEEZER_BASE`, `ITUNES_BASE` | Override cross-script metadata bridge endpoints. |
+| `NETEASE_ZDDYR_BASE`, `NETEASE_BILEIZHEN_BASE`, `NETEASE_KANGQI_BASE`, `WWWWEB_BASE`, `NETEASE_YUTANG_BASE` | Override NetEase and Kuwo stream resolver pool hosts. |
+
+</details>
+
+> [!NOTE]
+> Self-host your own Worker instead of sharing a public `*.workers.dev` URL to avoid Cloudflare's daily request quota and upstream per-IP rate limits. Binding a custom domain also enables Cloudflare's Cache API for edge caching.
+
+## API Endpoints
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /manifest.json` | BitChord addon manifest (`ETag` + `304` supported). |
+| `GET /search?q=...&title=...&artist=...&quality=lossless\|hires\|strict` | Speed-ranked lossless search with embedded duration-safe failover chains. |
+| `GET /stream/{id}?quality=lossless\|hires\|strict` | Resolves and probes the best verified lossless stream URL. |
+| `GET /play/pm/{id}` | Self-healing HTTP Range audio proxy (active when `PENCARI_BASE` is set). |
+| `GET /benchmark` | Live EWMA latency and circuit-breaker status (`?probe=1` to actively test). |
 
 ## Development & Tests
 
 ```bash
-npm test      # run unit & failover tests
-npm run dev   # run locally with Wrangler
+npm test      # run unit, ranking, cross-script bridge, and failover tests
+npm run dev   # start local Worker with Wrangler
 ```
 
-## Endpoints
+## Contributing & Support
 
-- `GET /manifest.json`: BitChord addon manifest
-- `GET /search?q=...&title=...&artist=...&quality=lossless|hires|strict`: speed-ranked FLAC search with embedded failover chains
-- `GET /stream/{id}?quality=lossless|hires|strict`: resolves and probes the best playable lossless stream
-- `GET /play/pm/{id}`: self-healing Range audio proxy (used when `PENCARI_BASE` is enabled)
-- `GET /benchmark`: live source latency and circuit-breaker status (`?probe=1` to actively test)
+- Found a broken upstream resolver or a track-matching edge case? Open an [Issue](https://github.com/Unknown2077/bitchord-flac-addon/issues) or submit a Pull Request.
+- If this project saves you time or improves your BitChord playback, **star the repository** (and click **Watch -> Releases only** if you want alerts when new fixes drop).
 
 ## Disclaimer
 
