@@ -1,4 +1,4 @@
-// BitChord addon: Speed-Benchmarked Lossless FLAC Aggregator (v1.1.2)
+// BitChord addon: Speed-Benchmarked Lossless FLAC Aggregator (v1.1.3)
 // - Pure Lossless FLAC priority (strict mode guarantees verified .flac container)
 // - Best-playable multi-source failover across 5 sources (gd -> kw -> ia -> mono -> pm)
 // - Half-open circuit breakers + strict Cloudflare Workers IoContext isolation
@@ -9,7 +9,7 @@
 const MANIFEST = {
   id: "dev.unknown2077.flac",
   name: "Lossless FLAC",
-  version: "1.1.2",
+  version: "1.1.3",
   resources: ["search", "stream"],
   allowDownloads: 1,
   settings: [
@@ -3813,7 +3813,27 @@ export function rankAndFilterTracks(
     fallbacksBySong.set(songKey, list);
   }
 
-  return scored.slice(0, MAX_SEARCH_RESULTS).map(({ track, normTitle, primArtist }) => {
+  const directCdnBySong = new Map();
+  for (const item of scored) {
+    if (!item.normTitle || item.isLossyFallback || item.isNonFlac) continue;
+    const src = item.track._source;
+    if (src !== "gd" && src !== "kw") continue;
+    const songKey = `${item.normTitle}|${item.primArtist}`;
+    const durs = directCdnBySong.get(songKey) ?? [];
+    durs.push(item.track.duration || 0);
+    directCdnBySong.set(songKey, durs);
+  }
+  // Keep slow-proxy `pm` embedded in direct-CDN `fb` failover chains, but don't emit a redundant
+  // top-level `pm` row when a fast direct CDN (`gd`/`kw`) already covers the same song/cut.
+  const visibleScored = scored.filter((item) => {
+    if (item.track._source !== "pm" || !item.normTitle) return true;
+    const directDurs = directCdnBySong.get(`${item.normTitle}|${item.primArtist}`);
+    if (!directDurs) return true;
+    const pmDur = item.track.duration || 0;
+    return !directDurs.some((d) => !d || !pmDur || Math.abs(d - pmDur) <= MAX_FALLBACK_DURATION_DRIFT_SEC);
+  });
+
+  return visibleScored.slice(0, MAX_SEARCH_RESULTS).map(({ track, normTitle, primArtist }) => {
     const { _source, _tier, _kbps, ...wireTrack } = track;
     if (wireTrack.id && normTitle) {
       const dec = decodeId(wireTrack.id);
@@ -3825,13 +3845,14 @@ export function rankAndFilterTracks(
         const seenRef = new Set([`${src}:${dec.i}`]);
         const alts = [];
         const rawCands = fallbacksBySong.get(songKey) ?? [];
-        // Prefer fallbacks with the closest runtime to avoid swapping across different edits/recordings.
+        // Keep speed-first source order among duration-verified matches (<= 3s) so a 1s rounding
+        // difference never promotes slow-proxy `pm` ahead of fast direct CDNs (`gd`/`kw`).
         const cands =
           trackDur > 0
             ? [...rawCands].sort((a, b) => {
-                const da = a.duration > 0 ? Math.abs(trackDur - a.duration) : MAX_FALLBACK_DURATION_DRIFT_SEC + 1;
-                const db = b.duration > 0 ? Math.abs(trackDur - b.duration) : MAX_FALLBACK_DURATION_DRIFT_SEC + 1;
-                return da - db;
+                const aHasDur = a.duration > 0 ? 0 : 1;
+                const bHasDur = b.duration > 0 ? 0 : 1;
+                return aHasDur - bHasDur;
               })
             : rawCands;
         const tryAdd = (cand, requireNewSource) => {
@@ -4575,8 +4596,8 @@ export default {
       const titleKey = encodeURIComponent(title.toLowerCase());
       const artistKey = encodeURIComponent(artist.toLowerCase());
       const modeTag = `${preferFastCd ? "cd" : "hr"}-${strictOnly ? "st" : "hq"}`;
-      const searchCacheKey = `search:v10:${modeTag}:${key}:${titleKey}:${artistKey}`;
-      const emptyCacheKey = `search-empty:v10:${modeTag}:${key}:${titleKey}:${artistKey}`;
+      const searchCacheKey = `search:v11:${modeTag}:${key}:${titleKey}:${artistKey}`;
+      const emptyCacheKey = `search-empty:v11:${modeTag}:${key}:${titleKey}:${artistKey}`;
 
       if (getL1(emptyCacheKey) === true) {
         return json({ tracks: [] });

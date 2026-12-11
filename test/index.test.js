@@ -388,11 +388,11 @@ test("validation, secret prefix, path traversal, empty relevance, and 3h Archive
   assert.equal(await headMan.text(), "");
 });
 
-test("v1.1.2 manifest ETag 304, unknown stream 404, and FLAC-first source ranking", async () => {
+test("v1.1.3 manifest ETag 304, unknown stream 404, and FLAC-first source ranking", async () => {
   resetSourceMetrics();
   const manRes = await worker.fetch(new Request("https://example.workers.dev/manifest.json"));
   const etag = manRes.headers.get("etag");
-  assert.equal(etag, '"v1.1.2"');
+  assert.equal(etag, '"v1.1.3"');
   const manJson = await manRes.json();
   assert.equal(manJson.name, "Lossless FLAC");
   const notMod = await worker.fetch(
@@ -942,7 +942,7 @@ test("E2E worker.fetch for OPTIONS, POST 405, /benchmark, /play/pm (HTML guard +
   const bench = await worker.fetch(new Request("https://example.workers.dev/benchmark"));
   assert.equal(bench.status, 200);
   const benchJson = await bench.json();
-  assert.equal(benchJson.version, "1.1.2");
+  assert.equal(benchJson.version, "1.1.3");
   assert.equal(benchJson.ranking.length, 5);
 
   const origFetch = globalThis.fetch;
@@ -3084,6 +3084,28 @@ test("katakana safe words, Kuwo promo boundaries, bridge artist guards, and Deez
     const noiseGdBody = await noiseGdRes.json();
     assert.equal(noiseGdBody.tracks[0].title, "星光ノクターン");
     assert.equal(decodeId(noiseGdBody.tracks[0].id).s, "mono");
+
+    // Redundant slow-proxy pm rows stay embedded in gd/kw fb chains (after direct CDNs even with 1s rounding diff),
+    // and are omitted as duplicate top-level /search rows when direct gd/kw already cover the same cut.
+    resetSourceMetrics();
+    const pmDeduped = rankAndFilterTracks(
+      [
+        { id: encodeId({ s: "gd", i: "gd-225", d: 225 }), title: "Nocturne Echo", artist: "Demo Synth", duration: 225, format: "flac", audioQuality: "LOSSLESS", _source: "gd", _tier: 2, _kbps: 1700 },
+        { id: encodeId({ s: "kw", i: "kw-226", d: 226 }), title: "Nocturne Echo", artist: "Demo Synth", duration: 226, format: "flac", audioQuality: "LOSSLESS", _source: "kw", _tier: 2, _kbps: 1000 },
+        { id: encodeId({ s: "pm", i: "pm-226", d: 226 }), title: "Nocturne Echo", artist: "Demo Synth", duration: 226, format: "flac", audioQuality: "HI_RES_LOSSLESS", _source: "pm", _tier: 2, _kbps: 3042 },
+        // Distinct 92s cut only on pm (>3s away) MUST remain visible!
+        { id: encodeId({ s: "pm", i: "pm-92", d: 92 }), title: "Nocturne Echo", artist: "Demo Synth", duration: 92, format: "flac", audioQuality: "LOSSLESS", _source: "pm", _tier: 1, _kbps: 950 },
+      ],
+      { q: "nocturne echo demo synth", title: "Nocturne Echo", artist: "Demo Synth" },
+    );
+    const pmTopIds = pmDeduped.map((t) => `${decodeId(t.id).s}:${decodeId(t.id).i}`);
+    assert.equal(pmTopIds.includes("pm:pm-226"), false);
+    assert.equal(pmTopIds.includes("pm:pm-92"), true);
+    const gdRow = pmDeduped.find((t) => decodeId(t.id).i === "gd-225");
+    const kwRow = pmDeduped.find((t) => decodeId(t.id).i === "kw-226");
+    assert.deepEqual(decodeId(gdRow.id).fb.map((f) => `${f.s}:${f.i}`), ["kw:kw-226", "pm:pm-226"]);
+    // 1s rounding diff (226 vs 225) MUST NOT place slow pm ahead of fast direct gd in kw's fb!
+    assert.deepEqual(decodeId(kwRow.id).fb.map((f) => `${f.s}:${f.i}`), ["gd:gd-225", "pm:pm-226"]);
   } finally {
     globalThis.fetch = origFetch;
     resetSourceMetrics();
