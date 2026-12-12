@@ -1,4 +1,4 @@
-// BitChord addon: Speed-Benchmarked Lossless FLAC Aggregator (v1.1.3)
+// BitChord addon: Speed-Benchmarked Lossless FLAC Aggregator (v1.1.4)
 // - Pure Lossless FLAC priority (strict mode guarantees verified .flac container)
 // - Best-playable multi-source failover across 5 sources (gd -> kw -> ia -> mono -> pm)
 // - Half-open circuit breakers + strict Cloudflare Workers IoContext isolation
@@ -9,14 +9,15 @@
 const MANIFEST = {
   id: "dev.unknown2077.flac",
   name: "Lossless FLAC",
-  version: "1.1.3",
+  version: "1.1.4",
   resources: ["search", "stream"],
   allowDownloads: 1,
   settings: [
     {
       key: "quality",
-      default: "lossless",
+      default: "auto",
       options: [
+        { value: "auto", label: "Auto (Follow BitChord Quality)" },
         { value: "lossless", label: "Fast 16-bit FLAC (HQ Fallback)" },
         { value: "hires", label: "Hi-Res 24-bit FLAC (HQ Fallback)" },
         { value: "strict", label: "Strict FLAC Only" },
@@ -27,18 +28,20 @@ const MANIFEST = {
 const MANIFEST_ETAG = `"v${MANIFEST.version}"`;
 
 const DEFAULT_NETEASE_SEARCH_URL = "https://music.163.com/api/cloudsearch/pc";
-const DEFAULT_NETEASE_ZDDYR_BASE = "https://yy.zddyr.top/lx/api";
+const DEFAULT_NETEASE_KXWA_BASE = "https://yy.kxwa.top/lx/api";
 const DEFAULT_NETEASE_BILEIZHEN_BASE = "https://api.bileizhen.top/api/netease";
-const DEFAULT_NETEASE_KANGQI_BASE = "https://ncm.kangqiovo.com/Song_V1";
-const DEFAULT_WWWWEB_BASE = "https://c.wwwweb.top/music/url";
-const DEFAULT_NETEASE_YUTANG_BASE = "https://api.yutangxiaowu.cn/api/music/Song_V1";
+const DEFAULT_NETEASE_JFJT_BASE = "https://dm.jfjt.cc/Song_V1";
+const DEFAULT_NETEASE_QIJIEYA_BASE = "https://api.qijieya.cn/meting";
 const DEFAULT_GD_BASE = "https://music-api.gdstudio.xyz/api.php";
 const DEFAULT_KUWO_SEARCH_URL = "https://search.kuwo.cn/r.s";
+const DEFAULT_KUWO_HAITANGW_BASE = "https://musicapi.haitangw.net/music/kw.php";
+const DEFAULT_KUWO_NXINXZ_BASE = "https://music.nxinxz.com/kw.php";
 const DEFAULT_MONO_BASE = "https://tracks.monochrome.st";
 const DEFAULT_ARCHIVE_BASE = "https://archive.org";
 const DEFAULT_DEEZER_BASE = "https://api.deezer.com";
 const DEFAULT_ITUNES_BASE = "https://itunes.apple.com";
 const DUMMY_AUDIO_HOST_RE = /(?:^|\.)(?:gitcode\.com|github\.com|githubusercontent\.com)$/i;
+const LX_MUSIC_UA = "lx-music";
 const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const GD_HEADERS = {
@@ -63,7 +66,14 @@ const BAD_HOST_COOLDOWN_MS = 90 * 1000;
 const CIRCUIT_OPEN_MS = 60 * 1000;
 const RATE_LIMIT_CIRCUIT_MS = 20 * 1000;
 const CIRCUIT_FAIL_THRESHOLD = 3;
+const MIRROR_FAIL_THRESHOLD = 2;
+const MIRROR_COOLDOWN_MS = 90 * 1000;
+const MIRROR_BROKEN_COOLDOWN_MS = 3 * 60 * 1000;
+const MIRROR_RATE_LIMIT_MS = 30 * 1000;
+const MIRROR_HEDGE_DELAY_MS = 450;
 const METRICS_PERSIST_THROTTLE_MS = 15 * 1000;
+const ENDPOINT_BROKEN_MSG_RE =
+  /接口不存在|(?:endpoint|route|path|api|page)\s+not\s*found|^\s*(?:404\s+)?not\s*found\s*$|invalid\s*(?:endpoint|route|path)|deprecated|no\s*route|unauthorized|forbidden/i;
 
 const MAX_CACHE_ENTRIES = 500;
 const MAX_SEARCH_RESULTS = 12;
@@ -192,7 +202,23 @@ const STREAM_FAILURE_PENALTY_MS = 6000;
 const MAX_PENALTY_MS = 24000;
 const BENCHMARK_EDGE_KEY = "metrics:v1";
 
+const MIRROR_CATALOG = {
+  gd: [
+    { name: "kxwa", seedMs: 320, biasMs: 0 },
+    { name: "bileizhen", seedMs: 380, biasMs: 60 },
+    { name: "jfjt", seedMs: 650, biasMs: 220 },
+    { name: "qijieya", seedMs: 1100, biasMs: 500 },
+    { name: "gdstudio", seedMs: 1400, biasMs: 750 },
+  ],
+  kw: [
+    { name: "kxwa", seedMs: 550, biasMs: 0 },
+    { name: "haitangw", seedMs: 750, biasMs: 150 },
+    { name: "nxinxz", seedMs: 1400, biasMs: 500 },
+  ],
+};
+
 const sourceStats = new Map();
+const mirrorStats = new Map();
 let metricsHydrated = false;
 let lastStatsPersistMs = 0;
 
@@ -211,10 +237,120 @@ function initSourceStat(source) {
   return stat;
 }
 
+function mirrorKey(source, name) {
+  return `${source}:${name}`;
+}
+
+function findMirrorMeta(source, name) {
+  return MIRROR_CATALOG[source]?.find((m) => m.name === name) ?? { name, seedMs: 1000, biasMs: 0 };
+}
+
+function initMirrorStat(source, name) {
+  const meta = findMirrorMeta(source, name);
+  const stat = {
+    source,
+    mirror: name,
+    ewmaMs: meta.seedMs,
+    failures: 0,
+    samples: 0,
+    lastStatus: 0,
+    endpointBroken: false,
+    cooldownUntil: 0,
+    lastUpdated: 0,
+  };
+  mirrorStats.set(mirrorKey(source, name), stat);
+  return stat;
+}
+
+export function resetMirrorMetrics() {
+  mirrorStats.clear();
+}
+
 export function resetSourceMetrics() {
   sourceStats.clear();
+  mirrorStats.clear();
   metricsHydrated = false;
   lastStatsPersistMs = 0;
+}
+
+export function isMirrorCoolingDown(source, name, now = Date.now()) {
+  const stat = mirrorStats.get(mirrorKey(source, name));
+  if (!stat || !stat.cooldownUntil) return false;
+  if (stat.cooldownUntil <= now) {
+    stat.cooldownUntil = 0;
+    stat.endpointBroken = false;
+    stat.failures = Math.min(stat.failures, 1);
+    return false;
+  }
+  return true;
+}
+
+export function recordMirrorResult(
+  source,
+  name,
+  ms,
+  ok = true,
+  status = 0,
+  { endpointBroken = false, now = Date.now() } = {},
+) {
+  const key = mirrorKey(source, name);
+  const stat = mirrorStats.get(key) ?? initMirrorStat(source, name);
+  const clampedMs = Math.max(20, Math.min(12000, Math.round(ms || 0)));
+  if (status) stat.lastStatus = status;
+  if (ok) {
+    stat.ewmaMs =
+      stat.samples === 0
+        ? Math.round(stat.ewmaMs * 0.35 + clampedMs * 0.65)
+        : Math.round(stat.ewmaMs * 0.65 + clampedMs * 0.35);
+    stat.failures = 0;
+    stat.endpointBroken = false;
+    stat.cooldownUntil = 0;
+    stat.samples += 1;
+  } else {
+    stat.failures = Math.min(5, stat.failures + 1);
+    stat.ewmaMs = Math.min(12000, Math.round(stat.ewmaMs * 0.7 + Math.max(clampedMs, 3500) * 0.3));
+    if (endpointBroken) {
+      stat.endpointBroken = true;
+      stat.cooldownUntil = Math.max(stat.cooldownUntil || 0, now + MIRROR_BROKEN_COOLDOWN_MS);
+    } else if (stat.failures >= MIRROR_FAIL_THRESHOLD) {
+      const openMs = status === 429 ? MIRROR_RATE_LIMIT_MS : MIRROR_COOLDOWN_MS;
+      stat.cooldownUntil = Math.max(stat.cooldownUntil || 0, now + openMs);
+    }
+  }
+  stat.lastUpdated = now;
+}
+
+export function getMirrorScore(source, name, now = Date.now()) {
+  isMirrorCoolingDown(source, name, now);
+  const stat = mirrorStats.get(mirrorKey(source, name)) ?? initMirrorStat(source, name);
+  const meta = findMirrorMeta(source, name);
+  return stat.ewmaMs + meta.biasMs + stat.failures * 1200 + (stat.endpointBroken ? 6000 : 0);
+}
+
+export function getMirrorSnapshot(now = Date.now()) {
+  const out = {};
+  for (const [source, list] of Object.entries(MIRROR_CATALOG)) {
+    out[source] = list
+      .map(({ name }) => {
+        const coolingDown = isMirrorCoolingDown(source, name, now);
+        const stat = mirrorStats.get(mirrorKey(source, name)) ?? initMirrorStat(source, name);
+        return {
+          mirror: name,
+          ewmaMs: stat.ewmaMs,
+          failures: stat.failures,
+          samples: stat.samples,
+          lastStatus: stat.lastStatus,
+          endpointBroken: Boolean(stat.endpointBroken && coolingDown),
+          coolingDown,
+          effectiveScoreMs: getMirrorScore(source, name, now),
+        };
+      })
+      .sort((a, b) => {
+        if (a.coolingDown !== b.coolingDown) return a.coolingDown ? 1 : -1;
+        return a.effectiveScoreMs - b.effectiveScoreMs;
+      });
+  }
+  return out;
 }
 
 // Per-request IoContext safe: never share a live async Promise across requests.
@@ -721,10 +857,13 @@ export function isValidSourceRef(ref) {
   return ref.s === "gd" || ref.s === "kw" || ref.s === "mono" || ref.s === "pm";
 }
 
-export function parseQualityMode(param) {
+export function parseQualityMode(param, tier = "") {
   const v = String(param || "").trim().toLowerCase();
   if (v === "strict") return { preferFastCd: false, strictOnly: true };
   if (v === "hires") return { preferFastCd: false, strictOnly: false };
+  if (v === "lossless") return { preferFastCd: true, strictOnly: false };
+  const t = String(tier || "").trim().toLowerCase();
+  if (/hi[-_ ]?res/.test(t)) return { preferFastCd: false, strictOnly: false };
   return { preferFastCd: true, strictOnly: false };
 }
 
@@ -932,11 +1071,21 @@ function applyBilingualTitleBridge(tracks, bilingual, targetArtist = "") {
       return track;
     }
     if (normalizeCjkCore(raw) !== bilingual.cjkCore) return track;
-    if (!artistMatchesTargetSet(track.artist, targetSet)) return track;
+    const rawTrackArtist = String(track.artist || "");
+    const isPureCjkTrackArtist = CJK_CHAR_RE.test(rawTrackArtist) && !LATIN_CHAR_RE.test(rawTrackArtist);
+    const seedDur = Number(bilingual.seedDuration) || 0;
+    const trackDur = Number(track.duration) || 0;
+    // When a catalog bridge seeded a Latin/romaji artist (e.g. from Monochrome/Kuwo), allow bridging
+    // exact-title native CJK-artist studio rows whose runtime matches the seed track within 5s.
+    const durationVerifiedCjkArtist =
+      isPureCjkTrackArtist &&
+      Boolean(bilingual.bridgeArtist && !CJK_CHAR_RE.test(bilingual.bridgeArtist)) &&
+      seedDur > 0 &&
+      trackDur > 0 &&
+      Math.abs(trackDur - seedDur) <= MAX_VERIFIED_DURATION_DRIFT_SEC;
+    if (!artistMatchesTargetSet(rawTrackArtist, targetSet) && !durationVerifiedCjkArtist) return track;
     const bridgedArtist =
-      bilingual.bridgeArtist &&
-      CJK_CHAR_RE.test(String(track.artist || "")) &&
-      !LATIN_CHAR_RE.test(String(track.artist || ""))
+      bilingual.bridgeArtist && isPureCjkTrackArtist
         ? bilingual.bridgeArtist
         : track.artist;
     return { ...track, title: `${raw} - ${bilingual.latin}`, artist: bridgedArtist };
@@ -1074,7 +1223,14 @@ function extractCatalogCjkBridge(catalogRows, query) {
     }
     const cjkCore = normalizeCjkCore(rawTitle);
     if (!cjkCore) continue;
-    return { cjk: rawTitle, latin: stripped, cjkCore, artist: rawArtist, bridgeArtist: rawArtist };
+    return {
+      cjk: rawTitle,
+      latin: stripped,
+      cjkCore,
+      artist: rawArtist,
+      bridgeArtist: rawArtist,
+      ...(Number(row?.duration) > 0 ? { seedDuration: Number(row.duration) } : {}),
+    };
   }
   return null;
 }
@@ -1766,26 +1922,131 @@ export async function probeMedia(mediaUrl, { timeoutMs = 3500, durationSec = 0, 
   }
 }
 
-async function fetchJsonWithStatus(url, timeoutMs = 3500, extraHeaders = {}) {
+function createTimedSignal(timeoutMs, parentSignal = null) {
+  const controller = new AbortController();
+  let timer = null;
+  const clearTimer = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  const onParentAbort = () => {
+    clearTimer();
+    try {
+      controller.abort();
+    } catch {
+      // ignore
+    }
+  };
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort();
+    } else {
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+  if (timeoutMs > 0 && !controller.signal.aborted) {
+    timer = setTimeout(() => {
+      timer = null;
+      try {
+        controller.abort();
+      } catch {
+        // ignore
+      }
+    }, timeoutMs);
+  }
+  return {
+    signal: controller.signal,
+    cleanup() {
+      clearTimer();
+      if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
+    },
+  };
+}
+
+function extractBodyStatusCode(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return 0;
+  for (const raw of [data.status, data.code]) {
+    if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return raw;
+    if (typeof raw === "string" && /^\s*\d+\s*$/.test(raw)) {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+  }
+  return 0;
+}
+
+function isBrokenEndpointResponse(status, data = null, errorText = "") {
+  if (status === 401 || status === 403 || status === 410) return true;
+  const isObj = Boolean(data && typeof data === "object" && !Array.isArray(data));
+  const msg = String((isObj ? data.message || data.msg || data.error : "") || errorText || "");
+  if (status === 200) {
+    if (isObj) {
+      const code = extractBodyStatusCode(data);
+      if (code === 401 || code === 403 || code === 410) return true;
+      if (code === 404 && ENDPOINT_BROKEN_MSG_RE.test(msg)) return true;
+      return false;
+    }
+    return Boolean(errorText && ENDPOINT_BROKEN_MSG_RE.test(errorText));
+  }
+  if (status === 404) {
+    if (ENDPOINT_BROKEN_MSG_RE.test(msg)) return true;
+    if (!isObj) return true;
+    return false;
+  }
+  return false;
+}
+
+async function readErrorPreview(res, maxBytes = 2048) {
+  try {
+    const raw = await readCappedBytes(res, maxBytes);
+    const text = new TextDecoder().decode(raw).trim();
+    let data = null;
+    if (text.startsWith("{")) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = null;
+      }
+    }
+    return { text, data };
+  } catch {
+    return { text: "", data: null };
+  }
+}
+
+async function fetchJsonWithStatus(url, timeoutMs = 3500, extraHeaders = {}, { signal = null } = {}) {
   const t0 = Date.now();
+  const timed = createTimedSignal(timeoutMs, signal);
   try {
     const res = await safeFetch(
       url,
       {
         headers: { accept: "application/json", ...extraHeaders },
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: timed.signal,
       },
       fetch,
       3,
     );
     const ms = Date.now() - t0;
     if (!res.ok) {
-      await res.body?.cancel().catch(() => {});
-      return { ok: false, status: res.status, data: null, ms };
+      let data = null;
+      let errorText = "";
+      if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) {
+        const preview = await readErrorPreview(res);
+        data = preview.data;
+        errorText = preview.text;
+      } else {
+        await res.body?.cancel().catch(() => {});
+      }
+      return { ok: false, status: res.status, data, errorText, ms, aborted: Boolean(signal?.aborted) };
     }
-    return { ok: true, status: res.status, data: await res.json(), ms };
+    return { ok: true, status: res.status, data: await res.json(), errorText: "", ms, aborted: false };
   } catch {
-    return { ok: false, status: 0, data: null, ms: Date.now() - t0 };
+    return { ok: false, status: 0, data: null, errorText: "", ms: Date.now() - t0, aborted: Boolean(signal?.aborted) };
+  } finally {
+    timed.cleanup();
   }
 }
 
@@ -1811,28 +2072,32 @@ function getNeteaseSearchUrl(env) {
   return getEnvUrl(env, "NETEASE_SEARCH_URL", DEFAULT_NETEASE_SEARCH_URL);
 }
 
-function getNeteaseZddyrBase(env) {
-  return getEnvUrl(env, "NETEASE_ZDDYR_BASE", DEFAULT_NETEASE_ZDDYR_BASE);
+function getNeteaseKxwaBase(env) {
+  return getEnvUrl(env, "NETEASE_KXWA_BASE", getEnvUrl(env, "NETEASE_ZDDYR_BASE", DEFAULT_NETEASE_KXWA_BASE));
 }
 
 function getNeteaseBileizhenBase(env) {
   return getEnvUrl(env, "NETEASE_BILEIZHEN_BASE", DEFAULT_NETEASE_BILEIZHEN_BASE);
 }
 
-function getNeteaseKangqiBase(env) {
-  return getEnvUrl(env, "NETEASE_KANGQI_BASE", DEFAULT_NETEASE_KANGQI_BASE);
+function getNeteaseJfjtBase(env) {
+  return getEnvUrl(env, "NETEASE_JFJT_BASE", DEFAULT_NETEASE_JFJT_BASE);
 }
 
-function getWwwwebBase(env) {
-  return getEnvUrl(env, "WWWWEB_BASE", DEFAULT_WWWWEB_BASE);
-}
-
-function getNeteaseYutangBase(env) {
-  return getEnvUrl(env, "NETEASE_YUTANG_BASE", DEFAULT_NETEASE_YUTANG_BASE);
+function getNeteaseQijieyaBase(env) {
+  return getEnvUrl(env, "NETEASE_QIJIEYA_BASE", DEFAULT_NETEASE_QIJIEYA_BASE);
 }
 
 function getKuwoSearchUrl(env) {
   return getEnvUrl(env, "KUWO_SEARCH_URL", DEFAULT_KUWO_SEARCH_URL);
+}
+
+function getKuwoHaitangwBase(env) {
+  return getEnvUrl(env, "KUWO_HAITANGW_BASE", DEFAULT_KUWO_HAITANGW_BASE);
+}
+
+function getKuwoNxinxzBase(env) {
+  return getEnvUrl(env, "KUWO_NXINXZ_BASE", DEFAULT_KUWO_NXINXZ_BASE);
 }
 
 function getArchiveBase(env) {
@@ -1856,9 +2121,12 @@ function normalizeAudioHref(rawUrl) {
 
 function isCleanUnencryptedAudio(data, href) {
   if (!href) return false;
-  if (data?.encrypted === true) return false;
+  const encFlag = String(data?.encrypted ?? "").trim().toLowerCase();
+  if (data?.encrypted === true || data?.encrypted === 1 || encFlag === "1" || encFlag === "true") return false;
   if (String(data?.ekey || "").trim().length > 0) return false;
-  if (/\.kwm(\?|$)/i.test(href)) return false;
+  if (/^(?:mflac\w*|kwm|ncm|qmc\w*|mgg\w*)$/i.test(String(data?.format || "").trim())) return false;
+  if (/\.(?:kwm|mflac\w*|ncm|qmc\w*|mgg\w*)(\?|$)/i.test(href)) return false;
+  if (/\/kwdec\.php(?:\?|$)/i.test(href)) return false;
   return true;
 }
 
@@ -1879,11 +2147,12 @@ function probeUrlFingerprint(rawUrl) {
   }
 }
 
-async function postJsonWithStatus(url, body, timeoutMs = 3000, extraHeaders = {}) {
+async function postJsonWithStatus(url, body, timeoutMs = 3000, extraHeaders = {}, { signal = null } = {}) {
   const t0 = Date.now();
   if (!isSafeUpstreamUrl(url)) {
-    return { ok: false, status: 0, data: null, ms: 0 };
+    return { ok: false, status: 0, data: null, errorText: "", ms: 0, aborted: false };
   }
+  const timed = createTimedSignal(timeoutMs, signal);
   try {
     const res = await fetch(url, {
       method: "POST",
@@ -1895,16 +2164,26 @@ async function postJsonWithStatus(url, body, timeoutMs = 3000, extraHeaders = {}
         ...extraHeaders,
       },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: timed.signal,
     });
     const ms = Date.now() - t0;
     if (!res.ok) {
-      await res.body?.cancel().catch(() => {});
-      return { ok: false, status: res.status, data: null, ms };
+      let data = null;
+      let errorText = "";
+      if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) {
+        const preview = await readErrorPreview(res);
+        data = preview.data;
+        errorText = preview.text;
+      } else {
+        await res.body?.cancel().catch(() => {});
+      }
+      return { ok: false, status: res.status, data, errorText, ms, aborted: Boolean(signal?.aborted) };
     }
-    return { ok: true, status: res.status, data: await res.json(), ms };
+    return { ok: true, status: res.status, data: await res.json(), errorText: "", ms, aborted: false };
   } catch {
-    return { ok: false, status: 0, data: null, ms: Date.now() - t0 };
+    return { ok: false, status: 0, data: null, errorText: "", ms: Date.now() - t0, aborted: Boolean(signal?.aborted) };
+  } finally {
+    timed.cleanup();
   }
 }
 
@@ -1986,16 +2265,328 @@ async function searchGdNetease(q, ctx = null, { ignoreCircuit = false, env = nul
   return out;
 }
 
-async function resolveGdNetease(id, { preferFastCd = false, hasFallback = false, ctx = null, env = null } = {}) {
+async function resolveRedirectMirror(
+  requestUrl,
+  baseUrl,
+  { timeoutMs, headers = { "user-agent": BROWSER_UA }, signal = null, maxHops = 1 } = {},
+) {
   const t0 = Date.now();
-  const encId = encodeURIComponent(id);
-  const totalBudgetMs = hasFallback ? 4800 : 8000;
-  const fallbackBr = preferFastCd ? 950 : 1800;
-  const hasCustomGdBase = getGdBase(env) !== DEFAULT_GD_BASE;
+  let currentUrl = String(requestUrl);
+  const apiHost = new URL(baseUrl).hostname.replace(/\.+$/, "").toLowerCase();
+  const timed = createTimedSignal(timeoutMs, signal);
+  try {
+    for (let hop = 0; hop < maxHops; hop += 1) {
+      if (!isSafeUpstreamUrl(currentUrl)) {
+        return { href: "", status: 0, ms: Date.now() - t0, endpointBroken: false, catalogMiss: false, aborted: false };
+      }
+      const res = await fetch(currentUrl, {
+        redirect: "manual",
+        headers,
+        signal: timed.signal,
+      });
+      const ms = Date.now() - t0;
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get("location") || "";
+        await res.body?.cancel().catch(() => {});
+        if (!loc) {
+          return { href: "", status: res.status, ms, endpointBroken: false, catalogMiss: true, aborted: false };
+        }
+        const resolved = new URL(loc, currentUrl);
+        if (!isSafeUpstreamUrl(resolved.toString())) {
+          return { href: "", status: 0, ms, endpointBroken: false, catalogMiss: false, aborted: false };
+        }
+        const currentHost = new URL(currentUrl).hostname.replace(/\.+$/, "").toLowerCase();
+        const resolvedHost = resolved.hostname.replace(/\.+$/, "").toLowerCase();
+        const hasAudioExt = /\.(flac|alac|wav|aiff|mp3|m4a|aac|ogg|opus)(\?|$)/i.test(resolved.pathname);
+        if (/\/kwplay\.php(?:\?|$)/i.test(resolved.pathname)) {
+          if (hop + 1 < maxHops) {
+            currentUrl = resolved.toString();
+            continue;
+          }
+          return { href: "", status: res.status, ms, endpointBroken: false, catalogMiss: true, aborted: false };
+        }
+        if ((resolvedHost === apiHost || resolvedHost === currentHost) && !hasAudioExt) {
+          return { href: "", status: res.status, ms, endpointBroken: false, catalogMiss: true, aborted: false };
+        }
+        const href = normalizeAudioHref(resolved.toString());
+        return {
+          href,
+          status: 200,
+          ms,
+          endpointBroken: false,
+          catalogMiss: !href,
+          aborted: false,
+        };
+      }
+      let data = null;
+      let errorText = "";
+      if (res.status === 200 || res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) {
+        const preview = await readErrorPreview(res);
+        data = preview.data;
+        errorText = preview.text;
+      } else {
+        await res.body?.cancel().catch(() => {});
+      }
+      const endpointBroken = isBrokenEndpointResponse(res.status, data, errorText);
+      const isObj = Boolean(data && typeof data === "object" && !Array.isArray(data));
+      if (res.status === 200 && isObj && !endpointBroken) {
+        const bodyCode = extractBodyStatusCode(data);
+        if (bodyCode === 429 || bodyCode >= 500) {
+          return {
+            href: "",
+            status: bodyCode,
+            ms,
+            endpointBroken: false,
+            catalogMiss: false,
+            aborted: Boolean(signal?.aborted),
+          };
+        }
+      }
+      const catalogMiss = !endpointBroken && (res.status === 200 || (res.status === 404 && isObj));
+      return {
+        href: "",
+        status: res.status,
+        ms,
+        endpointBroken,
+        catalogMiss,
+        aborted: Boolean(signal?.aborted),
+      };
+    }
+    return { href: "", status: 0, ms: Date.now() - t0, endpointBroken: false, catalogMiss: false, aborted: false };
+  } catch {
+    return {
+      href: "",
+      status: 0,
+      ms: Date.now() - t0,
+      endpointBroken: false,
+      catalogMiss: false,
+      aborted: Boolean(signal?.aborted),
+    };
+  } finally {
+    timed.cleanup();
+  }
+}
+
+function classifyJsonMirrorFailure(res) {
+  if (res.aborted) return { aborted: true, status: 0, endpointBroken: false, catalogMiss: false };
+  const isObj = Boolean(res.data && typeof res.data === "object" && !Array.isArray(res.data));
+  const endpointBroken = isBrokenEndpointResponse(res.status, res.data, res.errorText);
+  if (res.status === 200 && isObj && !endpointBroken) {
+    const bodyCode = extractBodyStatusCode(res.data);
+    if (bodyCode === 429 || bodyCode >= 500) {
+      return { aborted: false, status: bodyCode, endpointBroken: false, catalogMiss: false };
+    }
+  }
+  const catalogMiss = !endpointBroken && isObj && (res.status === 200 || res.status === 404);
+  return { aborted: false, status: res.status, endpointBroken, catalogMiss };
+}
+
+// Per-mirror health-ordered pool with hedged top-2 racing and loser cancellation.
+async function runMirrorPool(
+  source,
+  mirrors,
+  { totalBudgetMs, hedgeDelayMs = MIRROR_HEDGE_DELAY_MS, maxMirrors = 0, allowLastResort = true, ctx = null } = {},
+) {
+  const t0 = Date.now();
+  const now = Date.now();
+  const healthy = [];
+  const cooling = [];
+  for (const m of mirrors) {
+    if (m.pinned || !isMirrorCoolingDown(source, m.name, now)) {
+      healthy.push(m);
+    } else {
+      cooling.push(m);
+    }
+  }
+  healthy.sort((a, b) => {
+    if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+    return getMirrorScore(source, a.name, now) - getMirrorScore(source, b.name, now);
+  });
+  cooling.sort((a, b) => {
+    const ca = mirrorStats.get(mirrorKey(source, a.name))?.cooldownUntil || 0;
+    const cb = mirrorStats.get(mirrorKey(source, b.name))?.cooldownUntil || 0;
+    return ca - cb;
+  });
+
+  const baseActive = healthy.length > 0 ? healthy : cooling.slice(0, 2);
+  const active = maxMirrors > 0 ? baseActive.slice(0, maxMirrors) : baseActive;
+  const lastResort = allowLastResort && healthy.length > 0 ? cooling.slice(0, 1) : [];
+
+  let bestLossy = null;
+  let hadTransportError = false;
+  let hadHealthyCatalogMiss = false;
+  let failureStatus = 0;
+
   const remainingMs = (cap) => {
     const rem = totalBudgetMs - (Date.now() - t0);
     return rem >= 350 ? Math.min(cap, rem) : 0;
   };
+
+  const applyOutcome = (mirror, out) => {
+    if (!out || out.skipped || out.aborted) return null;
+    const ms = out.ms || 0;
+    if (out.doc?.url) {
+      recordMirrorResult(source, mirror.name, ms, true, out.status || 200);
+      if (out.doc._losslessCandidate) {
+        const { _losslessCandidate, ...cleanDoc } = out.doc;
+        return cleanDoc;
+      }
+      if (!bestLossy || (Number(out.doc.br) || 0) > (Number(bestLossy.br) || 0)) {
+        const { _losslessCandidate, ...cleanDoc } = out.doc;
+        bestLossy = cleanDoc;
+      }
+      hadHealthyCatalogMiss = true;
+      return null;
+    }
+    if (out.endpointBroken) {
+      recordMirrorResult(source, mirror.name, ms, false, out.status, { endpointBroken: true });
+      hadTransportError = true;
+      if (out.status === 429 || failureStatus !== 429) failureStatus = out.status;
+      return null;
+    }
+    if (isRetryableUpstreamStatus(out.status)) {
+      recordMirrorResult(source, mirror.name, ms, false, out.status);
+      hadTransportError = true;
+      if (out.status === 429 || failureStatus !== 429) failureStatus = out.status;
+      return null;
+    }
+    if (out.catalogMiss) {
+      recordMirrorResult(source, mirror.name, ms, true, out.status || 200);
+      hadHealthyCatalogMiss = true;
+      return null;
+    }
+    recordMirrorResult(source, mirror.name, ms, false, out.status);
+    hadTransportError = true;
+    if (out.status && failureStatus !== 429) failureStatus = out.status;
+    return null;
+  };
+
+  const invokeMirror = (mirror, signal) => {
+    const timeout = remainingMs(mirror.timeoutMs || 2200);
+    if (!timeout) return Promise.resolve({ doc: null, status: 0, ms: 0, skipped: true });
+    return Promise.resolve()
+      .then(() => mirror.run(timeout, signal))
+      .catch(() => ({ doc: null, status: 0, ms: 0, aborted: Boolean(signal?.aborted) }));
+  };
+
+  const trackAborted = (promise) => {
+    const settled = promise.catch(() => {});
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(settled);
+    }
+  };
+
+  // Phase A: Hedged race on top 2 healthy mirrors (staggered by hedgeDelayMs).
+  let nextIdx = 0;
+  if (active.length >= 2 && hedgeDelayMs > 0) {
+    const m0 = active[0];
+    const m1 = active[1];
+    const ctrl0 = new AbortController();
+    const p0 = invokeMirror(m0, ctrl0.signal);
+    const HEDGE_TICK = Symbol("hedge");
+    const first = await raceWithTimeout(p0, hedgeDelayMs, HEDGE_TICK);
+    if (first !== HEDGE_TICK) {
+      const winner0 = applyOutcome(m0, first);
+      if (winner0) {
+        recordSourceLatency(source, Date.now() - t0, true, first.status || 200, ctx, "stream");
+        return winner0;
+      }
+      nextIdx = 1;
+    } else if (Date.now() - t0 < totalBudgetMs) {
+      const ctrl1 = new AbortController();
+      const p1 = invokeMirror(m1, ctrl1.signal);
+      nextIdx = 2;
+      const tagged0 = p0.then((out) => ({ slot: 0, mirror: m0, out }));
+      const tagged1 = p1.then((out) => ({ slot: 1, mirror: m1, out }));
+      const firstDone = await Promise.race([tagged0, tagged1]);
+      const winnerA = applyOutcome(firstDone.mirror, firstDone.out);
+      if (winnerA) {
+        const loserCtrl = firstDone.slot === 0 ? ctrl1 : ctrl0;
+        const loserPromise = firstDone.slot === 0 ? p1 : p0;
+        try {
+          loserCtrl.abort();
+        } catch {
+          // ignore
+        }
+        trackAborted(loserPromise);
+        recordSourceLatency(source, Date.now() - t0, true, firstDone.out.status || 200, ctx, "stream");
+        return winnerA;
+      }
+      const secondPromise = firstDone.slot === 0 ? tagged1 : tagged0;
+      const waitRem = Math.max(0, totalBudgetMs - (Date.now() - t0));
+      const SECOND_TIMEOUT = Symbol("second_timeout");
+      const secondDone =
+        waitRem >= 100 ? await raceWithTimeout(secondPromise, waitRem, SECOND_TIMEOUT) : SECOND_TIMEOUT;
+      if (secondDone === SECOND_TIMEOUT) {
+        const slowCtrl = firstDone.slot === 0 ? ctrl1 : ctrl0;
+        try {
+          slowCtrl.abort();
+        } catch {
+          // ignore
+        }
+        trackAborted(secondPromise);
+      } else {
+        const winnerB = applyOutcome(secondDone.mirror, secondDone.out);
+        if (winnerB) {
+          recordSourceLatency(source, Date.now() - t0, true, secondDone.out.status || 200, ctx, "stream");
+          return winnerB;
+        }
+      }
+    } else {
+      try {
+        ctrl0.abort();
+      } catch {
+        // ignore
+      }
+      trackAborted(p0);
+      nextIdx = active.length;
+    }
+  }
+
+  // Phase B: Sequential fallback across remaining active mirrors.
+  for (let i = nextIdx; i < active.length; i += 1) {
+    if (Date.now() - t0 >= totalBudgetMs) break;
+    const mirror = active[i];
+    const out = await invokeMirror(mirror, null);
+    if (out.skipped) break;
+    const winner = applyOutcome(mirror, out);
+    if (winner) {
+      recordSourceLatency(source, Date.now() - t0, true, out.status || 200, ctx, "stream");
+      return winner;
+    }
+  }
+
+  // Phase C: Last-resort probe of 1 cooling mirror only if every healthy mirror errored out.
+  if (!bestLossy && !hadHealthyCatalogMiss && lastResort.length > 0 && Date.now() - t0 < totalBudgetMs) {
+    const mirror = lastResort[0];
+    const out = await invokeMirror(mirror, null);
+    if (!out.skipped) {
+      const winner = applyOutcome(mirror, out);
+      if (winner) {
+        recordSourceLatency(source, Date.now() - t0, true, out.status || 200, ctx, "stream");
+        return winner;
+      }
+    }
+  }
+
+  if (bestLossy) {
+    recordSourceLatency(source, Date.now() - t0, true, 200, ctx, "stream");
+    return bestLossy;
+  }
+  if (hadTransportError && !hadHealthyCatalogMiss) {
+    recordSourceLatency(source, Date.now() - t0, false, failureStatus, ctx, "stream");
+  }
+  return null;
+}
+
+async function resolveGdNetease(
+  id,
+  { preferFastCd = false, hasFallback = false, prewarm = false, ctx = null, env = null } = {},
+) {
+  const encId = encodeURIComponent(id);
+  const totalBudgetMs = prewarm ? 3000 : hasFallback ? 4800 : 8000;
+  const fallbackBr = preferFastCd ? 950 : 1800;
+  const hasCustomGdBase = getGdBase(env) !== DEFAULT_GD_BASE;
   const buildDoc = (href, rawBr, extra = {}) => {
     const brMatch = /^\s*(\d+)/.exec(String(rawBr ?? ""));
     const rawNum = brMatch ? Number(brMatch[1]) : 0;
@@ -2006,166 +2597,119 @@ async function resolveGdNetease(id, { preferFastCd = false, hasFallback = false,
     return { ...extra, url: href, br, _losslessCandidate: isFlac || (!isLossy && br >= MIN_LOSSLESS_FLAC_KBPS) };
   };
 
-  const tryGdstudio = async () => {
-    const timeout = remainingMs(hasFallback ? 1800 : 2600);
-    if (!timeout) return { doc: null, status: 0, skipped: true };
-    const br = preferFastCd ? 740 : 999;
-    const url = `${getGdBase(env)}?types=url&source=netease&id=${encId}&br=${br}`;
-    let res = await fetchJsonWithStatus(url, timeout, GD_HEADERS);
-    if (!res.ok && isRetryableUpstreamStatus(res.status) && res.status !== 520) {
-      const retryTimeout = remainingMs(hasFallback ? 1400 : 2000);
-      if (retryTimeout > 400) {
-        await new Promise((r) => setTimeout(r, 150));
-        res = await fetchJsonWithStatus(url, retryTimeout - 150, GD_HEADERS);
-      }
-    }
-    const href = res.ok ? normalizeAudioHref(res.data?.url) : "";
-    if (isCleanUnencryptedAudio(res.data, href)) {
-      return { doc: buildDoc(href, res.data?.br, res.data), status: res.status };
-    }
-    return { doc: null, status: res.status };
-  };
-
-  const tryZddyr = async () => {
-    const timeout = remainingMs(2100);
-    if (!timeout) return { doc: null, status: 0, skipped: true };
-    const quality = preferFastCd ? "flac" : "hires";
-    const url = `${getNeteaseZddyrBase(env)}/?source=netease&songmid=${encId}&quality=${quality}`;
-    const res = await fetchJsonWithStatus(url, timeout, { "user-agent": BROWSER_UA });
-    if (res.ok && res.data?.code === 200) {
-      const href = normalizeAudioHref(res.data?.url);
-      if (isCleanUnencryptedAudio(res.data, href)) {
-        return { doc: buildDoc(href, res.data?.br), status: res.status };
-      }
-    }
-    return { doc: null, status: res.status };
-  };
-
-  const tryBileizhen = async () => {
-    const timeout = remainingMs(2100);
-    if (!timeout) return { doc: null, status: 0, skipped: true };
-    const base = getNeteaseBileizhenBase(env);
-    const level = preferFastCd ? "lossless" : "hires";
-    const url = `${base}?id=${encId}&level=${level}`;
-    try {
-      const res = await fetch(url, {
-        redirect: "manual",
-        headers: { "user-agent": BROWSER_UA },
-        signal: AbortSignal.timeout(timeout),
-      });
-      const loc = res.status >= 300 && res.status < 400 ? res.headers.get("location") : "";
-      await res.body?.cancel().catch(() => {});
-      if (loc) {
-        const resolved = new URL(loc, url);
-        const apiHost = new URL(base).hostname.replace(/\.+$/, "").toLowerCase();
-        const resolvedHost = resolved.hostname.replace(/\.+$/, "").toLowerCase();
-        const isSelfRedirect =
-          resolvedHost === apiHost && !/\.(flac|alac|wav|aiff|mp3|m4a|aac|ogg)(\?|$)/i.test(resolved.pathname);
-        if (!isSelfRedirect) {
-          const href = normalizeAudioHref(resolved.toString());
-          if (isCleanUnencryptedAudio(null, href)) {
-            return { doc: buildDoc(href, 0), status: 200 };
+  const mirrors = [
+    {
+      name: "kxwa",
+      timeoutMs: 2100,
+      run: async (timeout, signal) => {
+        const quality = preferFastCd ? "flac" : "hires";
+        const url = `${getNeteaseKxwaBase(env)}/?source=wy&songmid=${encId}&quality=${quality}`;
+        const res = await fetchJsonWithStatus(url, timeout, { "user-agent": LX_MUSIC_UA }, { signal });
+        if (res.ok && res.data?.code === 200) {
+          const href = normalizeAudioHref(res.data?.url);
+          if (isCleanUnencryptedAudio(res.data, href)) {
+            return { doc: buildDoc(href, res.data?.br), status: res.status, ms: res.ms };
           }
         }
-      }
-      return { doc: null, status: res.status };
-    } catch {
-      return { doc: null, status: 0 };
-    }
-  };
+        return { doc: null, ms: res.ms, ...classifyJsonMirrorFailure(res) };
+      },
+    },
+    {
+      name: "bileizhen",
+      timeoutMs: 2100,
+      run: async (timeout, signal) => {
+        const base = getNeteaseBileizhenBase(env);
+        const level = preferFastCd ? "lossless" : "hires";
+        const url = `${base}?id=${encId}&level=${level}`;
+        const out = await resolveRedirectMirror(url, base, { timeoutMs: timeout, signal });
+        if (out.href && isCleanUnencryptedAudio(null, out.href)) {
+          return { doc: buildDoc(out.href, 0), status: 200, ms: out.ms };
+        }
+        return {
+          doc: null,
+          status: out.status,
+          ms: out.ms,
+          endpointBroken: out.endpointBroken,
+          catalogMiss: Boolean(out.href) || out.catalogMiss,
+          aborted: out.aborted,
+        };
+      },
+    },
+    {
+      name: "jfjt",
+      timeoutMs: 2300,
+      run: async (timeout, signal) => {
+        const base = getNeteaseJfjtBase(env);
+        const level = preferFastCd ? "lossless" : "hires";
+        const referer = `${new URL(base).origin}/`;
+        const res = await postJsonWithStatus(
+          base,
+          { url: String(id), level, type: "json" },
+          timeout,
+          { referer },
+          { signal },
+        );
+        const payload = res.data?.data || res.data;
+        const href = res.ok ? normalizeAudioHref(payload?.url) : "";
+        if (isCleanUnencryptedAudio(payload, href)) {
+          return { doc: buildDoc(href, payload?.br), status: res.status, ms: res.ms };
+        }
+        return { doc: null, ms: res.ms, ...classifyJsonMirrorFailure(res) };
+      },
+    },
+    {
+      name: "qijieya",
+      timeoutMs: 2400,
+      run: async (timeout, signal) => {
+        const base = getNeteaseQijieyaBase(env);
+        const br = preferFastCd ? 999 : 2000;
+        const url = `${base}/?server=netease&type=url&id=${encId}&br=${br}`;
+        const out = await resolveRedirectMirror(url, base, { timeoutMs: timeout, signal });
+        if (out.href && isCleanUnencryptedAudio(null, out.href)) {
+          return { doc: buildDoc(out.href, 0), status: 200, ms: out.ms };
+        }
+        return {
+          doc: null,
+          status: out.status,
+          ms: out.ms,
+          endpointBroken: out.endpointBroken,
+          catalogMiss: Boolean(out.href) || out.catalogMiss,
+          aborted: out.aborted,
+        };
+      },
+    },
+    {
+      name: "gdstudio",
+      pinned: hasCustomGdBase,
+      timeoutMs: hasFallback ? 1800 : 2600,
+      run: async (timeout, signal) => {
+        const br = preferFastCd ? 740 : 999;
+        const url = `${getGdBase(env)}?types=url&source=netease&id=${encId}&br=${br}`;
+        const res = await fetchJsonWithStatus(url, timeout, GD_HEADERS, { signal });
+        const href = res.ok ? normalizeAudioHref(res.data?.url) : "";
+        if (isCleanUnencryptedAudio(res.data, href)) {
+          return { doc: buildDoc(href, res.data?.br, res.data), status: res.status, ms: res.ms };
+        }
+        return { doc: null, ms: res.ms, ...classifyJsonMirrorFailure(res) };
+      },
+    },
+  ];
 
-  const tryKangqi = async () => {
-    const timeout = remainingMs(2200);
-    if (!timeout) return { doc: null, status: 0, skipped: true };
-    const level = preferFastCd ? "lossless" : "hires";
-    const url = `${getNeteaseKangqiBase(env)}?url=${encId}&level=${level}&type=json`;
-    const res = await fetchJsonWithStatus(url, timeout, { "user-agent": BROWSER_UA });
-    const href = res.ok ? normalizeAudioHref(res.data?.data?.url || res.data?.url) : "";
-    if (isCleanUnencryptedAudio(res.data?.data || res.data, href)) {
-      return { doc: buildDoc(href, res.data?.data?.br || res.data?.br), status: res.status };
-    }
-    return { doc: null, status: res.status };
-  };
-
-  const tryWwwweb = async () => {
-    const timeout = remainingMs(2300);
-    if (!timeout) return { doc: null, status: 0, skipped: true };
-    const quality = preferFastCd ? "flac" : "flac24bit";
-    const res = await postJsonWithStatus(
-      getWwwwebBase(env),
-      { source: "wy", musicId: String(id), quality },
-      timeout,
-    );
-    if (res.ok && res.data?.code === 200) {
-      const href = normalizeAudioHref(res.data?.url);
-      if (isCleanUnencryptedAudio(res.data, href)) {
-        return { doc: buildDoc(href, res.data?.br), status: res.status };
-      }
-    }
-    return { doc: null, status: res.status };
-  };
-
-  const tryYutang = async () => {
-    const timeout = remainingMs(2400);
-    if (!timeout) return { doc: null, status: 0, skipped: true };
-    const level = preferFastCd ? "lossless" : "hires";
-    const url = `${getNeteaseYutangBase(env)}?url=${encId}&level=${level}&type=json`;
-    const res = await fetchJsonWithStatus(url, timeout, { "user-agent": BROWSER_UA });
-    const href = res.ok ? normalizeAudioHref(res.data?.url || res.data?.data?.url) : "";
-    if (isCleanUnencryptedAudio(res.data?.data || res.data, href)) {
-      return { doc: buildDoc(href, res.data?.br || res.data?.data?.br), status: res.status };
-    }
-    return { doc: null, status: res.status };
-  };
-
-  const attempts = hasCustomGdBase
-    ? [tryGdstudio, tryZddyr, tryBileizhen, tryKangqi, tryWwwweb, tryYutang]
-    : [tryZddyr, tryBileizhen, tryKangqi, tryWwwweb, tryYutang, tryGdstudio];
-
-  let bestLossy = null;
-  let hadTransportError = false;
-  let hadHealthyCatalogMiss = false;
-  let failureStatus = 0;
-
-  for (let i = 0; i < attempts.length; i += 1) {
-    if (i > 0 && Date.now() - t0 >= totalBudgetMs) break;
-    const out = await attempts[i]();
-    if (out.skipped) break;
-    if (out.doc?.url) {
-      if (out.doc._losslessCandidate) {
-        const { _losslessCandidate, ...cleanDoc } = out.doc;
-        recordSourceLatency("gd", Date.now() - t0, true, out.status || 200, ctx, "stream");
-        return cleanDoc;
-      }
-      if (!bestLossy) {
-        const { _losslessCandidate, ...cleanDoc } = out.doc;
-        bestLossy = cleanDoc;
-      }
-      hadHealthyCatalogMiss = true;
-      continue;
-    }
-    if (isRetryableUpstreamStatus(out.status)) {
-      hadTransportError = true;
-      if (out.status === 429 || failureStatus !== 429) failureStatus = out.status;
-    } else if (out.status === 200 || out.status === 404) {
-      hadHealthyCatalogMiss = true;
-    }
-  }
-
-  if (bestLossy) {
-    recordSourceLatency("gd", Date.now() - t0, true, 200, ctx, "stream");
-    return bestLossy;
-  }
-  // Only count transport/5xx/429 failures against circuit; healthy 200/404 catalog misses must not trip gd!
-  if (hadTransportError && !hadHealthyCatalogMiss) {
-    recordSourceLatency("gd", Date.now() - t0, false, failureStatus, ctx, "stream");
-  }
-  return null;
+  return runMirrorPool("gd", mirrors, {
+    totalBudgetMs,
+    maxMirrors: prewarm ? 2 : 0,
+    allowLastResort: !prewarm,
+    ctx,
+  });
 }
 
-async function getGdDoc(id, ctx, { preferFastCd = false, hasFallback = false, edgeCacheEnabled = true, env = null } = {}) {
+async function getGdDoc(
+  id,
+  ctx,
+  { preferFastCd = false, hasFallback = false, prewarm = false, edgeCacheEnabled = true, env = null } = {},
+) {
   const key = `gd-stream:${preferFastCd ? "cd" : "hr"}:${encodeURIComponent(id)}`;
-  return cached(key, TTL_GD_URL_MS, () => resolveGdNetease(id, { preferFastCd, hasFallback, ctx, env }), {
+  return cached(key, TTL_GD_URL_MS, () => resolveGdNetease(id, { preferFastCd, hasFallback, prewarm, ctx, env }), {
     ctx,
     edgeCacheEnabled,
     shouldCache: (v) => Boolean(v?.url),
@@ -2329,6 +2873,19 @@ export function parseKuwoJson(raw) {
   }
 }
 
+function buildKuwoArtworkUrl(rawPic) {
+  const pic = String(rawPic || "").trim();
+  if (!pic) return undefined;
+  if (/^https?:\/\//i.test(pic)) {
+    const upgraded = pic.replace(/^http:\/\//i, "https://");
+    return isSafeUpstreamUrl(upgraded) ? upgraded : undefined;
+  }
+  if (pic.includes("..") || pic.includes("\\") || !/^[a-z0-9/._-]+$/i.test(pic)) return undefined;
+  const clean = pic.replace(/^\/+/, "").replace(/^120\//, "300/");
+  if (!clean || clean === "." || clean.endsWith("/")) return undefined;
+  return `https://img4.kuwo.cn/star/albumcover/${clean}`;
+}
+
 async function searchKuwo(q, ctx = null, { ignoreCircuit = false, env = null } = {}) {
   if (!q || (!ignoreCircuit && isCircuitOpen("kw"))) return [];
   const base = getKuwoSearchUrl(env);
@@ -2349,7 +2906,7 @@ async function searchKuwo(q, ctx = null, { ignoreCircuit = false, env = null } =
       url,
       {
         headers: { "user-agent": BROWSER_UA },
-        signal: AbortSignal.timeout(3200),
+        signal: AbortSignal.timeout(4500),
       },
       fetch,
       3,
@@ -2390,6 +2947,7 @@ async function searchKuwo(q, ctx = null, { ignoreCircuit = false, env = null } =
     const artist = cleanKuwoArtist(item.ARTIST || "Kuwo");
     const album = decodeHtmlEntities(item.ALBUM || "");
     const duration = durationSeconds(item.DURATION, { isMs: false });
+    const artworkURL = buildKuwoArtworkUrl(item.web_albumpic_short) || buildKuwoArtworkUrl(item.hts_MVPIC);
 
     let kbps = 950;
     const sizeMatch = /format:flac,size:([\d.]+)\s*Mb/i.exec(minfo);
@@ -2403,6 +2961,7 @@ async function searchKuwo(q, ctx = null, { ignoreCircuit = false, env = null } =
       title,
       artist: artist || "Kuwo",
       album,
+      ...(artworkURL ? { artworkURL } : {}),
       ...(duration ? { duration } : {}),
       format: "flac",
       audioQuality: kbps >= HIRES_KBPS_THRESHOLD ? "HI_RES_LOSSLESS" : "LOSSLESS",
@@ -2414,79 +2973,110 @@ async function searchKuwo(q, ctx = null, { ignoreCircuit = false, env = null } =
   return out;
 }
 
-async function resolveKuwo(id, { preferFastCd = false, hasFallback = false, ctx = null, env = null } = {}) {
-  const t0 = Date.now();
+async function resolveKuwo(
+  id,
+  { preferFastCd = false, hasFallback = false, prewarm = false, ctx = null, env = null } = {},
+) {
   const encId = encodeURIComponent(id);
-  const totalBudgetMs = hasFallback ? 3800 : 5600;
-  const remainingMs = (cap) => {
-    const rem = totalBudgetMs - (Date.now() - t0);
-    return rem >= 350 ? Math.min(cap, rem) : 0;
+  const totalBudgetMs = prewarm ? 3200 : hasFallback ? 4200 : 6200;
+  const parseBr = (rawBr) => {
+    const brMatch = /^\s*(\d+)/.exec(String(rawBr ?? ""));
+    const rawNum = brMatch ? Number(brMatch[1]) : 0;
+    const parsedBr = rawNum > 10000 ? Math.round(rawNum / 1000) : rawNum;
+    return parsedBr > 0 ? parsedBr : 950;
   };
+  const buildKwDoc = (href, rawBr) => ({
+    url: href,
+    br: parseBr(rawBr),
+    _losslessCandidate: true,
+  });
 
-  let hadTransportError = false;
-  let hadHealthyCatalogMiss = false;
-  let failureStatus = 0;
+  const mirrors = [
+    {
+      name: "kxwa",
+      timeoutMs: hasFallback ? 2400 : 3200,
+      run: async (timeout, signal) => {
+        const t0 = Date.now();
+        const base = getNeteaseKxwaBase(env);
+        const url = `${base}/?source=kw&songmid=${encId}&quality=flac`;
+        const res = await fetchJsonWithStatus(url, Math.min(timeout, 2200), { "user-agent": LX_MUSIC_UA }, { signal });
+        if (res.ok && res.data?.code === 200) {
+          let href = normalizeAudioHref(res.data?.url);
+          if (isCleanUnencryptedAudio(res.data, href) && !isExplicitLossyUrl(href)) {
+            if (/\/kwplay\.php(?:\?|$)/i.test(href)) {
+              const unwrapRem = timeout - (Date.now() - t0);
+              if (unwrapRem < 250) {
+                return { doc: null, status: 0, ms: Date.now() - t0, aborted: Boolean(signal?.aborted) };
+              }
+              const unwrapped = await resolveRedirectMirror(href, base, {
+                timeoutMs: unwrapRem,
+                headers: { "user-agent": LX_MUSIC_UA },
+                signal,
+                maxHops: 2,
+              });
+              if (unwrapped.href && isCleanUnencryptedAudio(res.data, unwrapped.href) && !isExplicitLossyUrl(unwrapped.href)) {
+                return { doc: buildKwDoc(unwrapped.href, res.data?.br), status: 200, ms: Date.now() - t0 };
+              }
+              return {
+                doc: null,
+                status: unwrapped.status,
+                ms: Date.now() - t0,
+                endpointBroken: unwrapped.endpointBroken,
+                catalogMiss: Boolean(unwrapped.href) || unwrapped.catalogMiss,
+                aborted: unwrapped.aborted,
+              };
+            }
+            return { doc: buildKwDoc(href, res.data?.br), status: res.status, ms: Date.now() - t0 };
+          }
+        }
+        return { doc: null, ms: Date.now() - t0, ...classifyJsonMirrorFailure(res) };
+      },
+    },
+    {
+      name: "haitangw",
+      timeoutMs: hasFallback ? 2400 : 3400,
+      run: async (timeout, signal) => {
+        const url = `${getKuwoHaitangwBase(env)}?id=${encId}&level=lossless&type=json`;
+        const res = await fetchJsonWithStatus(url, timeout, { "user-agent": BROWSER_UA }, { signal });
+        const payload = res.data?.data || res.data;
+        const href = res.ok ? normalizeAudioHref(payload?.url) : "";
+        if (isCleanUnencryptedAudio(payload, href) && !isExplicitLossyUrl(href)) {
+          return { doc: buildKwDoc(href, payload?.br), status: res.status, ms: res.ms };
+        }
+        return { doc: null, ms: res.ms, ...classifyJsonMirrorFailure(res) };
+      },
+    },
+    {
+      name: "nxinxz",
+      timeoutMs: hasFallback ? 2400 : 3600,
+      run: async (timeout, signal) => {
+        const url = `${getKuwoNxinxzBase(env)}?id=${encId}&level=lossless&type=json`;
+        const res = await fetchJsonWithStatus(url, timeout, { "user-agent": BROWSER_UA }, { signal });
+        const payload = res.data?.data || res.data;
+        const href = res.ok ? normalizeAudioHref(payload?.url) : "";
+        if (isCleanUnencryptedAudio(payload, href) && !isExplicitLossyUrl(href)) {
+          return { doc: buildKwDoc(href, payload?.br), status: res.status, ms: res.ms };
+        }
+        return { doc: null, ms: res.ms, ...classifyJsonMirrorFailure(res) };
+      },
+    },
+  ];
 
-  const trackFailure = (status) => {
-    if (isRetryableUpstreamStatus(status)) {
-      hadTransportError = true;
-      if (status === 429 || failureStatus !== 429) failureStatus = status;
-    } else if (status === 200 || status === 404) {
-      hadHealthyCatalogMiss = true;
-    }
-  };
-
-  // Primary: c.wwwweb.top (direct car-*.kuwo.cn FLAC CDN); if flac24bit misses cleanly, retry 16-bit flac!
-  const wwwwebQualities = preferFastCd ? ["flac"] : ["flac24bit", "flac"];
-  for (const q of wwwwebQualities) {
-    const timeout = remainingMs(hasFallback ? 2200 : 3000);
-    if (!timeout) break;
-    const ww = await postJsonWithStatus(getWwwwebBase(env), { source: "kw", musicId: String(id), quality: q }, timeout);
-    if (ww.ok && ww.data?.code === 200) {
-      const href = normalizeAudioHref(ww.data?.url);
-      if (isCleanUnencryptedAudio(ww.data, href) && !isExplicitLossyUrl(href)) {
-        recordSourceLatency("kw", Date.now() - t0, true, ww.status, ctx, "stream");
-        return { url: href, br: 950 };
-      }
-      hadHealthyCatalogMiss = true;
-      continue;
-    }
-    trackFailure(ww.status);
-    if (isRetryableUpstreamStatus(ww.status)) break;
-  }
-
-  // Fallback: yy.zddyr.top Kuwo endpoint
-  const zddTimeout = remainingMs(hasFallback ? 2000 : 2800);
-  if (zddTimeout) {
-    const zdd = await fetchJsonWithStatus(
-      `${getNeteaseZddyrBase(env)}/?source=kw&songmid=${encId}&quality=flac`,
-      zddTimeout,
-      { "user-agent": BROWSER_UA },
-    );
-    if (zdd.ok && zdd.data?.code === 200) {
-      const href = normalizeAudioHref(zdd.data?.url);
-      if (isCleanUnencryptedAudio(zdd.data, href) && !isExplicitLossyUrl(href)) {
-        const brMatch = /^\s*(\d+)/.exec(String(zdd.data?.br ?? ""));
-        const rawNum = brMatch ? Number(brMatch[1]) : 0;
-        const parsedBr = rawNum > 10000 ? Math.round(rawNum / 1000) : rawNum;
-        recordSourceLatency("kw", Date.now() - t0, true, zdd.status, ctx, "stream");
-        return { url: href, br: parsedBr > 0 ? parsedBr : 950 };
-      }
-      hadHealthyCatalogMiss = true;
-    } else {
-      trackFailure(zdd.status);
-    }
-  }
-
-  if (hadTransportError && !hadHealthyCatalogMiss) {
-    recordSourceLatency("kw", Date.now() - t0, false, failureStatus, ctx, "stream");
-  }
-  return null;
+  return runMirrorPool("kw", mirrors, {
+    totalBudgetMs,
+    maxMirrors: prewarm ? 2 : 0,
+    allowLastResort: !prewarm,
+    ctx,
+  });
 }
 
-async function getKwDoc(id, ctx, { preferFastCd = false, hasFallback = false, edgeCacheEnabled = true, env = null } = {}) {
+async function getKwDoc(
+  id,
+  ctx,
+  { preferFastCd = false, hasFallback = false, prewarm = false, edgeCacheEnabled = true, env = null } = {},
+) {
   const key = `kw-stream:${preferFastCd ? "cd" : "hr"}:${encodeURIComponent(id)}`;
-  return cached(key, TTL_GD_URL_MS, () => resolveKuwo(id, { preferFastCd, hasFallback, ctx, env }), {
+  return cached(key, TTL_GD_URL_MS, () => resolveKuwo(id, { preferFastCd, hasFallback, prewarm, ctx, env }), {
     ctx,
     edgeCacheEnabled,
     shouldCache: (v) => Boolean(v?.url),
@@ -4435,50 +5025,68 @@ async function resolveSingleStream(
   };
 }
 
-// Only prewarm tracks[0]. Never speculatively prewarm `mono` (protects its tight IP rate limit),
-// and for `gd` prewarm BOTH getGdDoc + probeMedia so /stream returns from cache (~200-600ms saved!).
-function prewarmTopTracks(tracks, ctx, preferFastCd, env, edgeCacheEnabled = true) {
-  if (!ctx || typeof ctx.waitUntil !== "function" || !tracks.length) return;
-  const top = tracks[0];
-  if (!top?.id) return;
-  const parsed = decodeId(top.id);
-  if (!isValidSourceRef(parsed)) return;
-  const src = parsed.s || "ia";
+// Prewarm up to maxTracks (default 2) distinct fast direct-CDN sources (`gd` + `kw`) from the top 3 matches
+// with a capped mirror budget so we stay safely under CF Workers' 50-subrequest limit. Never prewarm `mono`.
+function prewarmTopTracks(tracks, ctx, preferFastCd, env, edgeCacheEnabled = true, { maxTracks = 2 } = {}) {
+  if (!ctx || typeof ctx.waitUntil !== "function" || !tracks.length || maxTracks <= 0) return;
+  const seenSources = new Set();
+  let warmed = 0;
+  const limit = Math.min(tracks.length, 3);
 
-  if (src === "gd" && !isCircuitOpen("gd")) {
-    ctx.waitUntil(
-      getGdDoc(parsed.i, ctx, { preferFastCd, edgeCacheEnabled, env })
-        .then((doc) => {
-          if (doc?.url && isSafeUpstreamUrl(doc.url) && (/\.flac(\?|$)/i.test(doc.url) || Number(doc.br) >= MIN_LOSSLESS_FLAC_KBPS)) {
-            return probeGdTrack(parsed.i, doc.url, {
-              preferFastCd,
-              timeoutMs: 2200,
-              ctx,
-              edgeCacheEnabled,
-            });
-          }
-          return null;
-        })
-        .catch(() => {}),
-    );
-  } else if (src === "kw" && !isCircuitOpen("kw")) {
-    ctx.waitUntil(
-      getKwDoc(parsed.i, ctx, { preferFastCd, edgeCacheEnabled, env })
-        .then((doc) => {
-          if (doc?.url && isSafeUpstreamUrl(doc.url)) {
-            return probeKwTrack(parsed.i, doc.url, {
-              preferFastCd,
-              timeoutMs: 2200,
-              ctx,
-              edgeCacheEnabled,
-            });
-          }
-          return null;
-        })
-        .catch(() => {}),
-    );
-  } else if (src === "pm" && !isCircuitOpen("pm") && getPencariBase(env)) {
-    ctx.waitUntil(getPencariDoc(parsed.i, ctx, { env, edgeCacheEnabled }).catch(() => {}));
+  for (let idx = 0; idx < limit && warmed < maxTracks; idx += 1) {
+    const candidate = tracks[idx];
+    if (!candidate?.id) continue;
+    const parsed = decodeId(candidate.id);
+    if (!isValidSourceRef(parsed)) continue;
+    const src = parsed.s || "ia";
+    if (seenSources.has(src) || isCircuitOpen(src)) continue;
+
+    if (src === "gd") {
+      seenSources.add("gd");
+      warmed += 1;
+      ctx.waitUntil(
+        getGdDoc(parsed.i, ctx, { preferFastCd, hasFallback: true, prewarm: true, edgeCacheEnabled, env })
+          .then((doc) => {
+            if (
+              doc?.url &&
+              isSafeUpstreamUrl(doc.url) &&
+              !isExplicitLossyUrl(doc.url) &&
+              (/\.flac(\?|$)/i.test(doc.url) || Number(doc.br) >= MIN_LOSSLESS_FLAC_KBPS)
+            ) {
+              return probeGdTrack(parsed.i, doc.url, {
+                preferFastCd,
+                timeoutMs: 2200,
+                ctx,
+                edgeCacheEnabled,
+              });
+            }
+            return null;
+          })
+          .catch(() => {}),
+      );
+    } else if (src === "kw") {
+      seenSources.add("kw");
+      warmed += 1;
+      ctx.waitUntil(
+        getKwDoc(parsed.i, ctx, { preferFastCd, hasFallback: true, prewarm: true, edgeCacheEnabled, env })
+          .then((doc) => {
+            if (doc?.url && isSafeUpstreamUrl(doc.url)) {
+              return probeKwTrack(parsed.i, doc.url, {
+                preferFastCd,
+                timeoutMs: 2200,
+                ctx,
+                edgeCacheEnabled,
+              });
+            }
+            return null;
+          })
+          .catch(() => {}),
+      );
+    } else if (idx === 0 && src === "pm" && getPencariBase(env)) {
+      seenSources.add("pm");
+      warmed += 1;
+      ctx.waitUntil(getPencariDoc(parsed.i, ctx, { env, edgeCacheEnabled }).catch(() => {}));
+    }
   }
 }
 
@@ -4570,7 +5178,7 @@ export default {
     if (matched.route === "benchmark") {
       const active = url.searchParams.get("probe") === "1";
       const ranking = active ? await runLiveBenchmark(ctx, env, edgeCacheEnabled) : getBenchmarkSnapshot();
-      return json({ version: MANIFEST.version, ranking });
+      return json({ version: MANIFEST.version, ranking, mirrors: getMirrorSnapshot() });
     }
 
     if (matched.route === "search") {
@@ -4579,7 +5187,10 @@ export default {
       const artist = (url.searchParams.get("artist") || "").trim().slice(0, MAX_QUERY_LENGTH);
       const rawQuery = (q || `${artist} ${title}`.trim()).slice(0, MAX_QUERY_LENGTH);
       const effectiveQuery = cleanSearchQuery(rawQuery).slice(0, MAX_QUERY_LENGTH);
-      const { preferFastCd, strictOnly } = parseQualityMode(url.searchParams.get("quality"));
+      const { preferFastCd, strictOnly } = parseQualityMode(
+        url.searchParams.get("quality"),
+        url.searchParams.get("tier"),
+      );
 
       if (!effectiveQuery) return json({ tracks: [] });
 
@@ -4596,8 +5207,8 @@ export default {
       const titleKey = encodeURIComponent(title.toLowerCase());
       const artistKey = encodeURIComponent(artist.toLowerCase());
       const modeTag = `${preferFastCd ? "cd" : "hr"}-${strictOnly ? "st" : "hq"}`;
-      const searchCacheKey = `search:v11:${modeTag}:${key}:${titleKey}:${artistKey}`;
-      const emptyCacheKey = `search-empty:v11:${modeTag}:${key}:${titleKey}:${artistKey}`;
+      const searchCacheKey = `search:v12:${modeTag}:${key}:${titleKey}:${artistKey}`;
+      const emptyCacheKey = `search-empty:v12:${modeTag}:${key}:${titleKey}:${artistKey}`;
 
       if (getL1(emptyCacheKey) === true) {
         return json({ tracks: [] });
@@ -4605,6 +5216,7 @@ export default {
 
       let skipSearchCache = false;
       let didFastCutoff = false;
+      let didBridge = false;
       const tracks = await cachedSwr(
         searchCacheKey,
         TTL_SEARCH_FRESH_MS,
@@ -4617,7 +5229,7 @@ export default {
             { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
           );
           const kwPromise = cached(
-            `kw:v4:${cjkKey}`,
+            `kw:v5:${cjkKey}`,
             TTL_SEARCH_FRESH_MS,
             () => safeList(() => searchKuwo(cjkQuery, ctx, { env })),
             { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
@@ -4641,17 +5253,81 @@ export default {
             { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
           );
 
-          const rankAll = (gdRows, kwRows, monoRows, pmRows, archiveRows) =>
-            applyBilingualTitleBridge(
-              rankAndFilterTracks([...gdRows, ...kwRows, ...monoRows, ...pmRows, ...archiveRows], {
-                q: effectiveQuery,
-                title,
-                artist,
-                preferFastCd,
-              }),
-              bilingual,
+          const rankAll = (gdRows, kwRows, monoRows, pmRows, archiveRows) => {
+            const allRows = [...gdRows, ...kwRows, ...monoRows, ...pmRows, ...archiveRows];
+            if (!bilingual) {
+              return rankAndFilterTracks(allRows, { q: effectiveQuery, title, artist, preferFastCd });
+            }
+            let effectiveBilingual = bilingual;
+            if (artist && !CJK_CHAR_RE.test(artist)) {
+              const targetArtistSet = collectArtistVariants(artist);
+              const isCleanCjkTitle = (t) => {
+                const raw = String(t?.title || "").trim();
+                return (
+                  Boolean(raw) &&
+                  CJK_CHAR_RE.test(raw) &&
+                  !LATIN_CHAR_RE.test(raw) &&
+                  !BRIDGE_FORBIDDEN_PUNCT_RE.test(raw) &&
+                  !PENALTY_TAG_REGEXES.some((re) => re.test(raw)) &&
+                  !HARD_PENALTY_TAG_REGEXES.some((re) => re.test(String(t?.album || ""))) &&
+                  normalizeCjkCore(raw) === bilingual.cjkCore
+                );
+              };
+              const normBilingualLatin = normalizeText(bilingual.latin);
+              const normBilingualFull = normalizeText(`${bilingual.cjk} - ${bilingual.latin}`);
+              const normReqTitle = normalizeText(title);
+              const isCleanTargetTitle = (t) => {
+                if (isCleanCjkTitle(t)) return true;
+                const raw = String(t?.title || "").trim();
+                if (
+                  !raw ||
+                  PENALTY_TAG_REGEXES.some((re) => re.test(raw)) ||
+                  HARD_PENALTY_TAG_REGEXES.some((re) => re.test(String(t?.album || "")))
+                ) {
+                  return false;
+                }
+                const nt = normalizeText(raw);
+                return Boolean(nt) && (nt === normBilingualLatin || nt === normBilingualFull || nt === normReqTitle);
+              };
+              const latinSeeds = allRows.filter(
+                (t) => Number(t?.duration) > 0 && isCleanTargetTitle(t) && artistMatchesTargetSet(t.artist, targetArtistSet),
+              );
+              const latinMatchedSeed = latinSeeds.find((t) => Number(t.duration) >= 120) || latinSeeds[0];
+              let seedDuration = Number(latinMatchedSeed?.duration) || 0;
+              let nativeAlias = "";
+              if (!seedDuration) {
+                const hasDirectLatinArtist = [...gdRows, ...kwRows].some(
+                  (t) => isCleanTargetTitle(t) && artistMatchesTargetSet(t.artist, targetArtistSet),
+                );
+                if (!hasDirectLatinArtist) {
+                  const nativeDirects = [...gdRows, ...kwRows].filter((t) => {
+                    const a = String(t?.artist || "").trim();
+                    return isCleanCjkTitle(t) && CJK_CHAR_RE.test(a) && !LATIN_CHAR_RE.test(a) && Number(t?.duration) > 0;
+                  });
+                  const firstNativeDirect = nativeDirects.find((t) => Number(t.duration) >= 120) || nativeDirects[0];
+                  if (firstNativeDirect) {
+                    seedDuration = Number(firstNativeDirect.duration) || 0;
+                    nativeAlias = String(firstNativeDirect.artist || "").trim();
+                  }
+                }
+              }
+              effectiveBilingual = {
+                ...bilingual,
+                artist: nativeAlias || artist,
+                bridgeArtist: artist,
+                ...(seedDuration > 0 ? { seedDuration } : {}),
+              };
+            }
+            // Bridge BEFORE ranking so native-CJK-artist rows (gd/kw) unify with Latin-artist rows (mono/pm)
+            // into shared songKeys and fast direct CDNs outrank Monochrome.
+            const bridgedRows = applyBilingualTitleBridge(allRows, effectiveBilingual, artist);
+            return rankAndFilterTracks(bridgedRows, {
+              q: effectiveQuery,
+              title: `${bilingual.cjk} - ${bilingual.latin}`,
               artist,
-            );
+              preferFastCd,
+            });
+          };
 
           const pmEnabled = Boolean(getPencariBase(env));
           const hadOpenCircuit =
@@ -4695,53 +5371,67 @@ export default {
           // Cross-script fallback for clients that only send Latin `q` (no `title`/`artist` params):
           // trigger when direct FLAC CDNs (gd/kw) lack a full-length high-relevance match, or when
           // the best direct hit is only a bracketed subtitle/cover (rel < 85).
-          const directRows = [...gd, ...kw];
-          let topDirectRel = 0;
-          let topDirectHasFullLength = false;
-          let bestDirectRow = null;
-          for (const row of directRows) {
-            const rel = relevanceScore(row, title, artist, effectiveQuery);
-            const dur = Number(row.duration) || 0;
-            const isFull = dur === 0 || dur >= 120;
-            if (
-              rel > topDirectRel ||
-              (rel === topDirectRel && bestDirectRow && isFull && (Number(bestDirectRow.duration) || 0) > 0 && Number(bestDirectRow.duration) < 120)
-            ) {
-              topDirectRel = rel;
-              bestDirectRow = row;
-            }
-            if (rel >= 70 && isFull) {
-              topDirectHasFullLength = true;
-            }
-          }
-          const topInitialRel = initialRanked.length
-            ? relevanceScore(initialRanked[0], title, artist, effectiveQuery)
-            : 0;
           const normEffQuery = normalizeText(effectiveQuery);
           const normEffCompact = normEffQuery.replace(/\s+/g, "");
           const effQueryTokens = tokenize(effectiveQuery);
           const effQueryTokenSet = new Set(effQueryTokens);
-          const bestDirectTitle = bestDirectRow ? String(bestDirectRow.title || "").trim() : "";
-          const bestDirectHasSubtitle =
-            Boolean(bestDirectTitle) &&
-            BRIDGE_FORBIDDEN_PUNCT_RE.test(bestDirectTitle) &&
-            normalizeText(bestDirectTitle) !== normEffQuery;
-          const bestDirectArtistTokens = bestDirectRow
-            ? tokenize(bestDirectRow.artist).filter((t) => !ARTIST_STOPWORDS.has(t))
-            : [];
-          const bestDirectArtistInQuery =
-            bestDirectArtistTokens.length > 0 &&
-            bestDirectArtistTokens.some(
-              (t) => effQueryTokenSet.has(t) || (t.length >= 4 && normEffCompact.includes(t)),
-            );
           const qTokenCount = effQueryTokens.length;
-          const isDirectSubtitleOrCoverCandidate =
-            !title &&
-            !artist &&
-            qTokenCount >= 2 &&
-            topDirectRel < 85 &&
-            bestDirectHasSubtitle &&
-            (!bestDirectArtistInQuery || qTokenCount <= 3);
+          const computeDirectSummary = (gdList, kwList) => {
+            const rows = [...gdList, ...kwList];
+            let topRel = 0;
+            let hasFull = false;
+            let bestRow = null;
+            for (const row of rows) {
+              const rel = relevanceScore(row, title, artist, effectiveQuery);
+              const dur = Number(row.duration) || 0;
+              const isFull = dur === 0 || dur >= 120;
+              if (
+                rel > topRel ||
+                (rel === topRel &&
+                  bestRow &&
+                  isFull &&
+                  (Number(bestRow.duration) || 0) > 0 &&
+                  Number(bestRow.duration) < 120)
+              ) {
+                topRel = rel;
+                bestRow = row;
+              }
+              if (rel >= 70 && isFull) {
+                hasFull = true;
+              }
+            }
+            const bestTitle = bestRow ? String(bestRow.title || "").trim() : "";
+            const bestHasSubtitle =
+              Boolean(bestTitle) &&
+              BRIDGE_FORBIDDEN_PUNCT_RE.test(bestTitle) &&
+              normalizeText(bestTitle) !== normEffQuery;
+            const bestArtistTokens = bestRow
+              ? tokenize(bestRow.artist).filter((t) => !ARTIST_STOPWORDS.has(t))
+              : [];
+            const bestArtistInQuery =
+              bestArtistTokens.length > 0 &&
+              bestArtistTokens.some(
+                (t) => effQueryTokenSet.has(t) || (t.length >= 4 && normEffCompact.includes(t)),
+              );
+            const isSubtitleOrCover =
+              !title &&
+              !artist &&
+              qTokenCount >= 2 &&
+              topRel < 85 &&
+              bestHasSubtitle &&
+              (!bestArtistInQuery || qTokenCount <= 3);
+            return {
+              directRows: rows,
+              topDirectRel: topRel,
+              topDirectHasFullLength: hasFull,
+              isDirectSubtitleOrCoverCandidate: isSubtitleOrCover,
+            };
+          };
+          let { directRows, topDirectRel, topDirectHasFullLength, isDirectSubtitleOrCoverCandidate } =
+            computeDirectSummary(gd, kw);
+          let topInitialRel = initialRanked.length
+            ? relevanceScore(initialRanked[0], title, artist, effectiveQuery)
+            : 0;
           const isShortDirectOnly = !title && !artist && topDirectRel >= 70 && !topDirectHasFullLength;
           const wantsCrossScriptBridge =
             !bilingual &&
@@ -4749,37 +5439,62 @@ export default {
             (topDirectRel < 70 || isDirectSubtitleOrCoverCandidate || isShortDirectOnly);
 
           if (wantsCrossScriptBridge) {
+            didBridge = true;
             let settledKw = kw;
+            let settledMono = mono;
             let settledPm = pm;
             let bridgeTransportFailed = false;
-            let jpBridge = extractCatalogCjkBridge([...settledKw.slice(0, 5), ...settledPm.slice(0, 3)], effectiveQuery);
+            let jpBridge = extractCatalogCjkBridge(
+              [...settledKw.slice(0, 5), ...settledMono.slice(0, 5), ...settledPm.slice(0, 3)],
+              effectiveQuery,
+            );
             if (!jpBridge) {
               const needKwWait = settledKw.length === 0;
+              const needMonoWait = settledMono.length === 0;
               const needPmWait = pmEnabled && settledPm.length === 0;
               const kwWaitPromise = needKwWait
                 ? topDirectRel < 70 && isCircuitOpen("kw")
                   ? raceWithTimeout(
                       safeList(() => searchKuwo(effectiveQuery, ctx, { ignoreCircuit: true, env })),
-                      2000,
+                      3200,
                       [],
                     )
                   : fastCutoffUsed
-                    ? raceWithTimeout(kwPromise, 2000, [])
+                    ? raceWithTimeout(kwPromise, 3200, [])
                     : []
                 : settledKw;
+              const monoWaitPromise = needMonoWait && fastCutoffUsed ? raceWithTimeout(monoPromise, 1600, []) : settledMono;
               const pmWaitPromise = needPmWait && fastCutoffUsed ? raceWithTimeout(pmPromise, 1600, []) : settledPm;
-              const [fullKw, fullPm, metaRes] = await Promise.all([
+              const [fullKw, fullMono, fullPm, metaRes] = await Promise.all([
                 kwWaitPromise,
+                monoWaitPromise,
                 pmWaitPromise,
                 lookupCrossScriptBridge(effectiveQuery, { ctx, env, edgeCacheEnabled }),
               ]);
               if (Array.isArray(fullKw) && fullKw.length) settledKw = fullKw;
+              if (Array.isArray(fullMono) && fullMono.length) settledMono = fullMono;
               if (Array.isArray(fullPm) && fullPm.length) settledPm = fullPm;
               bridgeTransportFailed = Boolean(metaRes?.failed);
               jpBridge =
-                extractCatalogCjkBridge([...settledKw.slice(0, 5), ...settledPm.slice(0, 3)], effectiveQuery) ||
+                extractCatalogCjkBridge(
+                  [...settledKw.slice(0, 5), ...settledMono.slice(0, 5), ...settledPm.slice(0, 3)],
+                  effectiveQuery,
+                ) ||
                 metaRes?.bridge ||
                 null;
+            }
+
+            // Retain newly settled Wave 1 sources even if no CJK bridge applies (e.g. Kuwo-only Latin tracks).
+            if (settledKw.length > kw.length || settledMono.length > mono.length || settledPm.length > pm.length) {
+              if (settledKw.length > kw.length) kw = settledKw;
+              if (settledMono.length > mono.length) mono = settledMono;
+              if (settledPm.length > pm.length) pm = settledPm;
+              initialRanked = rankAll(gd, kw, mono, pm, archive);
+              topInitialRel = initialRanked.length
+                ? relevanceScore(initialRanked[0], title, artist, effectiveQuery)
+                : 0;
+              ({ directRows, topDirectRel, topDirectHasFullLength, isDirectSubtitleOrCoverCandidate } =
+                computeDirectSummary(gd, kw));
             }
 
             // When direct CDNs (gd/kw) already found a full-length rel >= 70 hit, only bridge if
@@ -4812,7 +5527,7 @@ export default {
                 { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
               );
               const bKwPromise = cached(
-                `kw:v4:${bridgeKey}`,
+                `kw:v5:${bridgeKey}`,
                 TTL_SEARCH_FRESH_MS,
                 () => safeList(() => searchKuwo(bridgeQuery, ctx, { env })),
                 { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
@@ -4827,8 +5542,10 @@ export default {
                 : Promise.resolve([]);
 
               const settledKwHasCjk = settledKw.some((t) => normalizeCjkCore(t.title) === jpBridge.cjkCore);
+              const settledMonoHasCjk = settledMono.some((t) => normalizeCjkCore(t.title) === jpBridge.cjkCore);
               const settledPmHasCjk = settledPm.some((t) => normalizeCjkCore(t.title) === jpBridge.cjkCore);
               const settledKwCjk = settledKwHasCjk ? settledKw : [];
+              const settledMonoCjk = settledMonoHasCjk ? settledMono : [];
               const settledPmCjk = settledPmHasCjk ? settledPm : [];
               const [bGd, bKw, bPm] = await Promise.all([
                 raceWithTimeout(bGdPromise, 2200, []),
@@ -4841,7 +5558,11 @@ export default {
                 jpBridge.bridgeArtist && jpBridge.bridgeArtist !== jpBridge.artist ? jpBridge.bridgeArtist : "";
               const wave1Retained = [
                 ...(topDirectRel >= 70 && topDirectHasFullLength ? gd : []),
-                ...(topInitialRel >= 70 ? pm : []),
+                ...(topInitialRel >= 70
+                  ? settledPmHasCjk
+                    ? pm.filter((t) => normalizeCjkCore(t.title) !== jpBridge.cjkCore)
+                    : pm
+                  : []),
               ];
               const bridgedSuffix = ` - ${jpBridge.latin}`;
               const hasValidBridgedHit = (rows) =>
@@ -4859,13 +5580,13 @@ export default {
                 });
               const rankBridged = (gdRows, kwRows, pmRows) => {
                 // Bridge BEFORE ranking so mixed-script artist credits unify into shared songKeys
-                // (enabling gd<->kw fb chains) and exact bridged titles outrank retained Wave 1 cuts.
+                // (enabling gd<->kw<->mono fb chains) and exact bridged titles outrank retained Wave 1 cuts.
                 const bridgedWave2 = applyBilingualTitleBridge(
-                  [...gdRows, ...kwRows, ...pmRows],
+                  [...gdRows, ...kwRows, ...pmRows, ...settledMono],
                   jpBridge,
                   jpBridge.artist,
                 );
-                return rankAndFilterTracks([...bridgedWave2, ...wave1Retained, ...mono, ...archive], {
+                return rankAndFilterTracks([...bridgedWave2, ...wave1Retained, ...archive], {
                   q: bridgeQuery,
                   title: `${jpBridge.cjk} - ${jpBridge.latin}`,
                   artist: jpBridge.artist,
@@ -4873,7 +5594,7 @@ export default {
                   preferFastCd,
                 });
               };
-              if (bGd.length + mergedKw.length + mergedPm.length > 0) {
+              if (bGd.length + mergedKw.length + mergedPm.length + settledMonoCjk.length > 0) {
                 const bridgedRanked = rankBridged(bGd, mergedKw, mergedPm);
                 if (bridgedRanked.length > 0 && hasValidBridgedHit(bridgedRanked)) {
                   bridgeSucceeded = true;
@@ -4909,7 +5630,13 @@ export default {
               }
             }
             // Never poison search/empty caches when bridging failed on low-relevance hits, transient bridge errors, or Wave-2 misses.
-            if (!bridgeSucceeded && (topInitialRel < 70 || bridgeTransportFailed || Boolean(jpBridge))) {
+            const resolvedDirectLatin =
+              !jpBridge && topDirectRel >= 70 && topDirectHasFullLength && !isDirectSubtitleOrCoverCandidate;
+            if (
+              !bridgeSucceeded &&
+              !resolvedDirectLatin &&
+              (topInitialRel < 70 || bridgeTransportFailed || Boolean(jpBridge))
+            ) {
               skipSearchCache = true;
               fastCutoffUsed = false;
             }
@@ -4941,10 +5668,11 @@ export default {
             ctx.waitUntil(
               Promise.all([gdPromise, kwPromise, monoPromise, pmPromise, archivePromise])
                 .then(([fullGd, fullKw, fullMono, fullPm, fullIa]) => {
-                  const fullCount = fullGd.length + fullKw.length + fullMono.length + fullPm.length + fullIa.length;
+                  const bestKw = fullKw.length >= kw.length ? fullKw : kw;
+                  const fullCount = fullGd.length + bestKw.length + fullMono.length + fullPm.length + fullIa.length;
                   const initCount = gd.length + kw.length + mono.length + pm.length + archive.length;
                   if (fullCount > initCount) {
-                    const enriched = rankAll(fullGd, fullKw, fullMono, fullPm, fullIa);
+                    const enriched = rankAll(fullGd, bestKw, fullMono, fullPm, fullIa);
                     if (enriched.length > 0) {
                       deleteL1(emptyCacheKey);
                       const envObj = { v: enriched, at: Date.now(), backfill: true };
@@ -4974,7 +5702,8 @@ export default {
           setL1(emptyCacheKey, true, TTL_EMPTY_SEARCH_MS);
         }
       } else {
-        prewarmTopTracks(tracks, ctx, preferFastCd, env, edgeCacheEnabled);
+        const prewarmMax = didBridge ? (edgeCacheEnabled ? 0 : 1) : 2;
+        prewarmTopTracks(tracks, ctx, preferFastCd, env, edgeCacheEnabled, { maxTracks: prewarmMax });
       }
       return json({ tracks });
     }
@@ -5193,7 +5922,10 @@ export default {
 
     if (matched.route === "stream") {
       const id = matched.id;
-      const { preferFastCd, strictOnly } = parseQualityMode(url.searchParams.get("quality"));
+      const { preferFastCd, strictOnly } = parseQualityMode(
+        url.searchParams.get("quality"),
+        url.searchParams.get("tier"),
+      );
 
       const parsed = decodeId(id);
       if (!isValidSourceRef(parsed)) return emptyResponse(404);

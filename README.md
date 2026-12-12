@@ -25,7 +25,7 @@
 ## Features
 
 - **Verified Lossless FLAC Playback:** Probes binary `fLaC` `STREAMINFO` headers (sample rate, bit depth, channels, and actual duration) before serving playback, with a strict native `.flac`-only mode.
-- **Multi-Source Failover & Speed Routing:** Live EWMA latency tracking and half-open circuit breakers route requests to the fastest healthy catalog while embedding duration-safe fallback chains (within 3 seconds of runtime).
+- **Multi-Source Failover & Hedged Mirror Racing:** Live per-source and per-mirror EWMA tracking, automatic cooldowns for broken/rate-limited mirrors, and staggered top-2 hedged racing route requests to the fastest healthy catalog while embedding duration-safe fallback chains (within 3 seconds of runtime).
 - **Canonical Studio Matching:** Matches exact `artist + title` pairs, demotes concatenated `"Artist - Title"` uploads, preserves Kuwo `SONGNAME` take markers, and penalizes Off-Vocal, Instrumental, Karaoke, Tribute, and TV-size cuts unless explicitly requested.
 - **Cross-Script CJK Bridging:** Automatically resolves romanized or translated queries to native CJK catalog releases for both `q+title+artist` and `q`-only BitChord clients, unifying mixed-script artist credits into shared failover chains.
 - **Zero-Dependency Edge Runtime:** Runs on Cloudflare Workers Free tier with no paid bindings, optional `ADDON_SECRET` route locking, and zero audio files hosted on your Worker.
@@ -81,7 +81,8 @@ https://flac-unknown2077.your-subdomain.workers.dev
 
 | Mode | Setting Value | Behavior |
 | --- | --- | --- |
-| **Fast 16-bit FLAC (HQ Fallback)** *(default)* | `lossless` | Fastest CD-quality 16-bit FLAC; falls back to 320 kbps HQ only if lossless is unavailable. |
+| **Auto (Follow BitChord Quality)** *(default)* | `auto` | Follows BitChord's requested `tier` (`HI_RES_LOSSLESS` -> 24-bit Hi-Res, `LOSSLESS` -> fast 16-bit FLAC with HQ fallback). |
+| **Fast 16-bit FLAC (HQ Fallback)** | `lossless` | Fastest CD-quality 16-bit FLAC; falls back to 320 kbps HQ only if lossless is unavailable. |
 | **Hi-Res 24-bit FLAC (HQ Fallback)** | `hires` | Prefers 24-bit / high-sample-rate FLAC when available, with 16-bit FLAC and HQ fallback. |
 | **Strict FLAC Only** | `strict` | Serves only verified native `.flac` files (`audio/flac`); never falls back to lossy audio. |
 
@@ -101,8 +102,8 @@ Enabled out of the box and routed automatically by live latency and health:
 
 | Source | Lossless Tiers | Delivery | Notes |
 | --- | --- | --- | --- |
-| **NetEase** | 16-bit / 24-bit FLAC | Direct CDN | Metadata, artwork, and multi-host non-CF resolver failover pool. |
-| **Kuwo** | 16-bit / 24-bit FLAC | Direct CDN | Independent catalog with resolver failover and `SONGNAME` take-marker preservation. |
+| **NetEase** | 16-bit / 24-bit FLAC | Direct CDN | Metadata, artwork, and hedged multi-host non-CF resolver pool with per-mirror health tracking. |
+| **Kuwo** | 16-bit FLAC | Direct CDN | Independent catalog with cover artwork, `SONGNAME` take-marker preservation, and hedged multi-host resolver failover. |
 | **Monochrome** | 16-bit / 24-bit FLAC | Direct Stream | Secondary lossless catalog with automatic rate-limit isolation. |
 | **Internet Archive** | 16-bit / 24-bit FLAC | Direct CDN | Archived albums, public-domain classics, and live recordings. |
 | **PencariMusic** *(optional)* | 16-bit / 24-bit FLAC | Self-healing Range Proxy | Enabled only when `PENCARI_BASE` is set. |
@@ -134,7 +135,7 @@ All defaults are documented in [.dev.vars.example](.dev.vars.example).
 | --- | --- |
 | `MONO_BASE`, `GD_BASE`, `NETEASE_SEARCH_URL`, `KUWO_SEARCH_URL`, `ARCHIVE_BASE` | Override primary catalog search or stream upstream URLs. |
 | `DEEZER_BASE`, `ITUNES_BASE` | Override cross-script metadata bridge endpoints. |
-| `NETEASE_ZDDYR_BASE`, `NETEASE_BILEIZHEN_BASE`, `NETEASE_KANGQI_BASE`, `WWWWEB_BASE`, `NETEASE_YUTANG_BASE` | Override NetEase and Kuwo stream resolver pool hosts. |
+| `NETEASE_KXWA_BASE`, `NETEASE_BILEIZHEN_BASE`, `NETEASE_JFJT_BASE`, `NETEASE_QIJIEYA_BASE`, `KUWO_HAITANGW_BASE`, `KUWO_NXINXZ_BASE` | Override NetEase and Kuwo stream resolver pool hosts. |
 
 </details>
 
@@ -146,10 +147,10 @@ All defaults are documented in [.dev.vars.example](.dev.vars.example).
 | Endpoint | Description |
 | --- | --- |
 | `GET /manifest.json` | BitChord addon manifest (`ETag` + `304` supported). |
-| `GET /search?q=...&title=...&artist=...&quality=lossless\|hires\|strict` | Speed-ranked lossless search with embedded duration-safe failover chains. |
-| `GET /stream/{id}?quality=lossless\|hires\|strict` | Resolves and probes the best verified lossless stream URL. |
+| `GET /search?q=...&title=...&artist=...&quality=auto\|lossless\|hires\|strict&tier=...` | Speed-ranked lossless search with embedded duration-safe failover chains and top-2 background prewarming. |
+| `GET /stream/{id}?quality=auto\|lossless\|hires\|strict&tier=...` | Resolves and probes the best verified lossless stream URL. |
 | `GET /play/pm/{id}` | Self-healing HTTP Range audio proxy (active when `PENCARI_BASE` is set). |
-| `GET /benchmark` | Live EWMA latency and circuit-breaker status (`?probe=1` to actively test). |
+| `GET /benchmark` | Live source ranking, per-mirror health/cooldown telemetry, and circuit-breaker status (`?probe=1` to actively test). |
 
 ## Development & Tests
 
