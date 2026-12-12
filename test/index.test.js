@@ -15,10 +15,12 @@ import worker, {
   extractBilingualTitle,
   getBenchmarkSnapshot,
   getBlockBounds,
+  getMirrorSnapshot,
   getSourceScore,
   isBadHost,
   isCircuitOpen,
   isEdgeCacheAvailable,
+  isMirrorCoolingDown,
   isMp4Header,
   isSafeUpstreamUrl,
   isValidSourceRef,
@@ -32,9 +34,11 @@ import worker, {
   parseRangeHeader,
   probeMedia,
   rankAndFilterTracks,
+  recordMirrorResult,
   recordSourceLatency,
   relevanceScore,
   resetBadHosts,
+  resetMirrorMetrics,
   resetSourceMetrics,
   safeFetch,
 } from "../src/index.js";
@@ -388,11 +392,11 @@ test("validation, secret prefix, path traversal, empty relevance, and 3h Archive
   assert.equal(await headMan.text(), "");
 });
 
-test("v1.1.3 manifest ETag 304, unknown stream 404, and FLAC-first source ranking", async () => {
+test("v1.1.4 manifest ETag 304, unknown stream 404, and FLAC-first source ranking", async () => {
   resetSourceMetrics();
   const manRes = await worker.fetch(new Request("https://example.workers.dev/manifest.json"));
   const etag = manRes.headers.get("etag");
-  assert.equal(etag, '"v1.1.3"');
+  assert.equal(etag, '"v1.1.4"');
   const manJson = await manRes.json();
   assert.equal(manJson.name, "Lossless FLAC");
   const notMod = await worker.fetch(
@@ -942,8 +946,10 @@ test("E2E worker.fetch for OPTIONS, POST 405, /benchmark, /play/pm (HTML guard +
   const bench = await worker.fetch(new Request("https://example.workers.dev/benchmark"));
   assert.equal(bench.status, 200);
   const benchJson = await bench.json();
-  assert.equal(benchJson.version, "1.1.3");
+  assert.equal(benchJson.version, "1.1.4");
   assert.equal(benchJson.ranking.length, 5);
+  assert.ok(Array.isArray(benchJson.mirrors?.gd) && benchJson.mirrors.gd.length === 5);
+  assert.ok(Array.isArray(benchJson.mirrors?.kw) && benchJson.mirrors.kw.length === 3);
 
   const origFetch = globalThis.fetch;
   try {
@@ -1622,11 +1628,12 @@ test("NetEase non-CF resolver pool failover, HTTPS upgrade, dummy host rejection
     const flac24 = buildFlacHeader({ sampleRate: 96000, channels: 2, bitDepth: 24, totalSamples: 96000 * 225 });
     const flac16 = buildFlacHeader({ sampleRate: 44100, channels: 2, bitDepth: 16, totalSamples: 44100 * 225 });
 
-    // 1. NetEase pool: zddyr returns MP3 downgrade -> bileizhen self-redirects ->
-    //    kangqi succeeds with 24-bit FLAC (upgraded http->https!)
+    // 1. NetEase pool: kxwa returns MP3 downgrade -> bileizhen self-redirects ->
+    //    jfjt succeeds with 24-bit FLAC (verified Referer header + http->https upgrade!)
+    let seenJfjtReferer = "";
     globalThis.fetch = async (url, opts) => {
       const u = String(url);
-      if (u.includes("yy.zddyr.top")) {
+      if (u.includes("yy.kxwa.top")) {
         return new Response(JSON.stringify({ code: 200, url: "http://m701.music.126.net/demo/low.mp3", br: 320 }), {
           status: 200,
           headers: { "content-type": "application/json" },
@@ -1636,9 +1643,10 @@ test("NetEase non-CF resolver pool failover, HTTPS upgrade, dummy host rejection
         assert.equal(opts?.redirect, "manual");
         return new Response(null, { status: 302, headers: { location: "/error-page" } });
       }
-      if (u.includes("ncm.kangqiovo.com")) {
+      if (u.includes("dm.jfjt.cc/Song_V1")) {
+        seenJfjtReferer = String(opts?.headers?.referer || "");
         return new Response(
-          JSON.stringify({ data: { url: "http://m801.music.126.net/demo/track24.flac" } }),
+          JSON.stringify({ status: 200, data: { url: "http://m801.music.126.net/demo/track24.flac" } }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
@@ -1655,6 +1663,7 @@ test("NetEase non-CF resolver pool failover, HTTPS upgrade, dummy host rejection
     const neRes = await worker.fetch(new Request(`https://example.workers.dev/stream/${neId}?quality=hires`));
     assert.equal(neRes.status, 200);
     const neJson = await neRes.json();
+    assert.equal(seenJfjtReferer, "https://dm.jfjt.cc/");
     assert.equal(neJson.url, "https://m801.music.126.net/demo/track24.flac");
     assert.equal(neJson.bitDepth, 24);
     assert.equal(neJson.sampleRate, 96000);
@@ -1662,9 +1671,10 @@ test("NetEase non-CF resolver pool failover, HTTPS upgrade, dummy host rejection
 
     // 2. HQ fallback: if all NetEase resolvers only have 320k lossy, lossless returns 200 while strict returns 404;
     //    bps bitrates (128000) normalize to 128 kbps and are rejected below the 256 kbps HQ floor.
+    resetSourceMetrics();
     globalThis.fetch = async (url) => {
       const u = String(url);
-      if (u.includes("yy.zddyr.top")) {
+      if (u.includes("yy.kxwa.top")) {
         if (u.includes("ne-m4a-only")) {
           return new Response(
             JSON.stringify({ code: 200, br: 320000, url: "http://m701.music.126.net/demo/only320.m4a" }),
@@ -1682,7 +1692,10 @@ test("NetEase non-CF resolver pool failover, HTTPS upgrade, dummy host rejection
           headers: { "content-type": "application/json" },
         });
       }
-      return new Response(JSON.stringify({ code: 404 }), { status: 404 });
+      return new Response(JSON.stringify({ code: 200, url: "" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
     };
     const neMp3Id = encodeId({ s: "gd", i: "ne-mp3-only", d: 225 });
     const hqRes = await worker.fetch(new Request(`https://example.workers.dev/stream/${neMp3Id}?quality=lossless`));
@@ -1706,7 +1719,7 @@ test("NetEase non-CF resolver pool failover, HTTPS upgrade, dummy host rejection
       404,
     );
 
-    // 3. Healthy 200/404 catalog misses across all NetEase resolvers must not open the gd circuit.
+    // 3. Healthy 200 catalog misses across all NetEase resolvers must not open the gd circuit.
     resetSourceMetrics();
     globalThis.fetch = async () =>
       new Response(JSON.stringify({ code: 200, encrypted: true, url: "" }), {
@@ -1719,12 +1732,12 @@ test("NetEase non-CF resolver pool failover, HTTPS upgrade, dummy host rejection
     }
     assert.equal(isCircuitOpen("gd"), false);
 
-    // 4. Kuwo: dummy trailing-dot gitcode host, encrypted ekey/.kwm, and MP3 downgrade rejected;
-    //    searchKuwo E2E with real ExecutionContext.waitUntil, DC_TARGETID:"0", and double-escaped \\u0026.
+    // 4. Kuwo: kxwa kwplay.php 302 unwrap -> direct *.kuwo.cn FLAC; encrypted:1 / dummy host / aac rejected ->
+    //    haitangw & nxinxz failover; searchKuwo E2E with real ExecutionContext.waitUntil & DC_TARGETID:"0".
     resetSourceMetrics();
-    const seenKwQualities = [];
-    let zddKwCalled = false;
-    globalThis.fetch = async (url, opts) => {
+    let haitangwCalled = false;
+    let nxinxzCalled = false;
+    globalThis.fetch = async (url) => {
       const u = String(url);
       if (u.includes("search.kuwo.cn/r.s")) {
         return new Response(
@@ -1732,40 +1745,41 @@ test("NetEase non-CF resolver pool failover, HTTPS upgrade, dummy host rejection
           { status: 200, headers: { "content-type": "text/plain" } },
         );
       }
-      if (u.includes("c.wwwweb.top/music/url")) {
-        const body = JSON.parse(opts.body);
-        seenKwQualities.push(body.quality);
-        if (body.musicId === "555002" && body.quality === "flac24bit") {
-          return new Response(
-            JSON.stringify({ code: 200, ekey: "  ", url: "https://raw.gitcode.com./dummy/preview.mp3" }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          );
-        }
-        if (body.musicId === "555002" && body.quality === "flac") {
-          return new Response(
-            JSON.stringify({ code: 200, ekey: "", url: "http://car-sycdn.kuwo.cn/demo/555002.flac" }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          );
-        }
-        if (body.musicId === "555004" && body.quality === "flac24bit") {
-          return new Response(
-            JSON.stringify({ code: 200, ekey: "", url: "http://car-sycdn.kuwo.cn/demo/downgraded.mp3" }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          );
-        }
-        return new Response(JSON.stringify({ code: 200, ekey: "secret-key", url: "http://car-sycdn.kuwo.cn/enc.kwm" }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
-      }
-      if (u.includes("yy.zddyr.top/lx/api/?source=kw&songmid=555004")) {
-        zddKwCalled = true;
+      if (u.includes("yy.kxwa.top/lx/api/?source=kw&songmid=555002")) {
         return new Response(
-          JSON.stringify({ code: 200, br: 950000, url: "http://car-er.kuwo.cn/demo/555004.flac" }),
+          JSON.stringify({ code: 200, url: "https://yy.kxwa.top/lx/api/kwplay.php?mid=555002&q=flac" }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
-      if (u === "https://car-sycdn.kuwo.cn/demo/555002.flac" || u === "https://car-er.kuwo.cn/demo/555004.flac") {
+      if (u.includes("yy.kxwa.top/lx/api/kwplay.php?mid=555002")) {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "http://bd-lv.kuwo.cn/demo/555002.flac" },
+        });
+      }
+      if (u.includes("yy.kxwa.top/lx/api/?source=kw&songmid=555004")) {
+        // Numeric encrypted: 1 & mflac must be rejected cleanly!
+        return new Response(
+          JSON.stringify({ code: 200, encrypted: 1, format: "mflac", url: "https://yy.kxwa.top/lx/api/kwdec.php?mid=555004" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("musicapi.haitangw.net/music/kw.php") && u.includes("id=555004")) {
+        haitangwCalled = true;
+        // Dummy trailing-dot gitcode host must be rejected -> falls over to nxinxz!
+        return new Response(
+          JSON.stringify({ code: 200, data: { url: "https://raw.gitcode.com./dummy/preview.flac" } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("music.nxinxz.com/kw.php") && u.includes("id=555004")) {
+        nxinxzCalled = true;
+        return new Response(
+          JSON.stringify({ code: 200, data: { url: "http://car-lv.kuwo.cn/demo/555004.flac" } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u === "https://bd-lv.kuwo.cn/demo/555002.flac" || u === "https://car-lv.kuwo.cn/demo/555004.flac") {
         return new Response(flac16, {
           status: 206,
           headers: { "content-type": "audio/x-flac", "content-range": "bytes 0-25/26000000" },
@@ -1793,21 +1807,18 @@ test("NetEase non-CF resolver pool failover, HTTPS upgrade, dummy host rejection
     assert.equal(decodeId(kwSearchJson.tracks[0].id).i, "555002");
     assert.equal(kwSearchJson.tracks[0].artist, "Demo Band, Guest");
     assert.ok(pendingWaitUntil.length > 0);
-    // Reset after search background prewarm (default lossless mode calls flac) before testing hires/strict retry.
-    seenKwQualities.length = 0;
 
-    // Retries flac24bit -> flac on wwwweb after dummy trailing-dot gitcode URL is rejected.
+    // Unwraps kxwa kwplay.php 302 to direct https://bd-lv.kuwo.cn/.../*.flac!
     const kwId = encodeId({ s: "kw", i: "555002", d: 225 });
     const kwRes = await worker.fetch(new Request(`https://example.workers.dev/stream/${kwId}?quality=strict`), {}, execCtx);
     assert.equal(kwRes.status, 200);
     const kwJson = await kwRes.json();
-    assert.equal(kwJson.url, "https://car-sycdn.kuwo.cn/demo/555002.flac");
+    assert.equal(kwJson.url, "https://bd-lv.kuwo.cn/demo/555002.flac");
     assert.equal(kwJson.codec, "flac");
     assert.equal(kwJson.mimeType, "audio/flac");
     assert.equal(kwJson.bitDepth, 16);
-    assert.deepEqual(seenKwQualities, ["flac24bit", "flac"]);
 
-    // Rejects wwwweb MP3 downgrade (flac24bit) and encrypted ekey/.kwm (flac) -> falls over to zddyr kw FLAC.
+    // Rejects kxwa encrypted:1/kwdec.php and haitangw dummy gitcode host -> falls over to nxinxz FLAC.
     const kwFailoverId = encodeId({ s: "kw", i: "555004", d: 225 });
     const kwFailoverRes = await worker.fetch(
       new Request(`https://example.workers.dev/stream/${kwFailoverId}?quality=hires`),
@@ -1815,14 +1826,16 @@ test("NetEase non-CF resolver pool failover, HTTPS upgrade, dummy host rejection
       execCtx,
     );
     assert.equal(kwFailoverRes.status, 200);
-    assert.equal(zddKwCalled, true);
+    assert.equal(haitangwCalled, true);
+    assert.equal(nxinxzCalled, true);
     const kwFailoverJson = await kwFailoverRes.json();
-    assert.equal(kwFailoverJson.url, "https://car-er.kuwo.cn/demo/555004.flac");
+    assert.equal(kwFailoverJson.url, "https://car-lv.kuwo.cn/demo/555004.flac");
     assert.equal(kwFailoverJson.codec, "flac");
 
     // 5. SSRF redirect on third-party resolver (302 -> metadata IP) is blocked cleanly.
+    resetSourceMetrics();
     globalThis.fetch = async (url) => {
-      if (String(url).includes("yy.zddyr.top")) {
+      if (String(url).includes("yy.kxwa.top")) {
         return new Response(null, { status: 302, headers: { location: "http://169.254.169.254/latest" } });
       }
       return new Response(null, { status: 404 });
@@ -3106,6 +3119,459 @@ test("katakana safe words, Kuwo promo boundaries, bridge artist guards, and Deez
     assert.deepEqual(decodeId(gdRow.id).fb.map((f) => `${f.s}:${f.i}`), ["kw:kw-226", "pm:pm-226"]);
     // 1s rounding diff (226 vs 225) MUST NOT place slow pm ahead of fast direct gd in kw's fb!
     assert.deepEqual(decodeId(kwRow.id).fb.map((f) => `${f.s}:${f.i}`), ["gd:gd-225", "pm:pm-226"]);
+  } finally {
+    globalThis.fetch = origFetch;
+    resetSourceMetrics();
+  }
+});
+
+test("per-mirror health cooldown, hedged racing loser-abort, broken-404 circuit trip, and /benchmark mirrors", async () => {
+  resetSourceMetrics();
+  resetMirrorMetrics();
+
+  // 1. Per-mirror cooldown & half-open decay
+  const tNow = Date.now();
+  recordMirrorResult("gd", "kxwa", 4000, false, 502, { now: tNow });
+  assert.equal(isMirrorCoolingDown("gd", "kxwa", tNow), false);
+  recordMirrorResult("gd", "kxwa", 4000, false, 502, { now: tNow });
+  assert.equal(isMirrorCoolingDown("gd", "kxwa", tNow), true);
+  assert.equal(isMirrorCoolingDown("gd", "kxwa", tNow + 95_000), false);
+  // Broken endpoint cools down immediately on the first hit
+  recordMirrorResult("kw", "nxinxz", 120, false, 404, { endpointBroken: true, now: tNow });
+  assert.equal(isMirrorCoolingDown("kw", "nxinxz", tNow), true);
+  const snap = getMirrorSnapshot(tNow);
+  assert.equal(snap.kw.find((m) => m.mirror === "nxinxz")?.endpointBroken, true);
+  assert.equal(snap.kw[snap.kw.length - 1].mirror, "nxinxz");
+
+  const origFetch = globalThis.fetch;
+  try {
+    const flac16 = buildFlacHeader({ sampleRate: 44100, channels: 2, bitDepth: 16, totalSamples: 44100 * 210 });
+
+    // 2. Hedged race: slow primary kxwa (>1500ms) triggers hedge on bileizhen at 450ms ->
+    //    bileizhen wins immediately, aborts kxwa, and does NOT falsely penalize kxwa!
+    resetSourceMetrics();
+    let kxwaAborted = false;
+    globalThis.fetch = async (url, opts = {}) => {
+      const u = String(url);
+      if (u.includes("yy.kxwa.top")) {
+        return new Promise((_res, rej) => {
+          opts.signal?.addEventListener("abort", () => {
+            kxwaAborted = true;
+            rej(new Error("aborted"));
+          });
+        });
+      }
+      if (u.includes("api.bileizhen.top")) {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "http://m801.music.126.net/hedged/win.flac" },
+        });
+      }
+      if (u === "https://m801.music.126.net/hedged/win.flac") {
+        return new Response(flac16, {
+          status: 206,
+          headers: { "content-type": "audio/flac", "content-range": "bytes 0-25/25000000" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+    const tStart = Date.now();
+    const hedgeId = encodeId({ s: "gd", i: "hedge-1", d: 210 });
+    const hedgeRes = await worker.fetch(new Request(`https://example.workers.dev/stream/${hedgeId}`));
+    const elapsed = Date.now() - tStart;
+    assert.equal(hedgeRes.status, 200);
+    assert.equal((await hedgeRes.json()).url, "https://m801.music.126.net/hedged/win.flac");
+    assert.equal(kxwaAborted, true);
+    assert.ok(elapsed < 1500, `Hedged race took too long: ${elapsed}ms`);
+    assert.equal(getMirrorSnapshot().gd.find((m) => m.mirror === "kxwa")?.failures, 0);
+
+    // 3. Endpoint-broken 404 ("接口不存在") across all Kuwo mirrors immediately cools down every mirror
+    //    AND trips kw's source circuit breaker (instead of masking as a healthy catalog miss)!
+    resetSourceMetrics();
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ code: 404, message: "接口不存在" }), {
+        status: 404,
+        headers: { "content-type": "application/json" },
+      });
+    for (let i = 0; i < 2; i += 1) {
+      const deadKwId = encodeId({ s: "kw", i: `dead-kw-${i}`, d: 210 });
+      assert.equal((await worker.fetch(new Request(`https://example.workers.dev/stream/${deadKwId}`))).status, 404);
+    }
+    assert.equal(isCircuitOpen("kw"), true);
+    const kwMirrors = getMirrorSnapshot().kw;
+    assert.ok(kwMirrors.every((m) => m.coolingDown && m.endpointBroken));
+
+    // 4. Subsequent request skips a cooled-down primary mirror completely (0 calls to dead kxwa)
+    resetSourceMetrics();
+    recordMirrorResult("kw", "kxwa", 150, false, 404, { endpointBroken: true });
+    let kxwaCalledAfterCooldown = false;
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("yy.kxwa.top")) {
+        kxwaCalledAfterCooldown = true;
+        return new Response(null, { status: 500 });
+      }
+      if (u.includes("musicapi.haitangw.net")) {
+        return new Response(
+          JSON.stringify({ code: 200, data: { url: "https://car-lv.kuwo.cn/fast/skip-dead.flac" } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u === "https://car-lv.kuwo.cn/fast/skip-dead.flac") {
+        return new Response(flac16, {
+          status: 206,
+          headers: { "content-type": "audio/flac", "content-range": "bytes 0-25/25000000" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+    const skipDeadId = encodeId({ s: "kw", i: "skip-dead-1", d: 210 });
+    const skipDeadRes = await worker.fetch(new Request(`https://example.workers.dev/stream/${skipDeadId}`));
+    assert.equal(skipDeadRes.status, 200);
+    assert.equal((await skipDeadRes.json()).url, "https://car-lv.kuwo.cn/fast/skip-dead.flac");
+    assert.equal(kxwaCalledAfterCooldown, false);
+
+    // 5. Audit regressions: HTTP 200 {"code":429} fails mirror & trips circuit; "Song not found" is NOT endpointBroken;
+    //    highest-bitrate bestLossy (320k) beats earlier 128k; expired broken cooldown decays effectiveScoreMs.
+    resetSourceMetrics();
+    const tDecay = Date.now();
+    recordMirrorResult("kw", "nxinxz", 120, false, 404, { endpointBroken: true, now: tDecay });
+    const scoreDuring = getMirrorSnapshot(tDecay).kw.find((m) => m.mirror === "nxinxz").effectiveScoreMs;
+    const snapAfter = getMirrorSnapshot(tDecay + 200_000).kw.find((m) => m.mirror === "nxinxz");
+    assert.equal(snapAfter.coolingDown, false);
+    assert.equal(snapAfter.endpointBroken, false);
+    assert.ok(snapAfter.effectiveScoreMs < scoreDuring - 5000);
+
+    resetSourceMetrics();
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("yy.kxwa.top")) {
+        return new Response(JSON.stringify({ code: 429, msg: "rate limited" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (u.includes("musicapi.haitangw.net")) {
+        return new Response(JSON.stringify({ code: 404, msg: "Song not found" }), {
+          status: 404,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (u.includes("music.nxinxz.com")) {
+        return new Response(JSON.stringify({ code: 500, msg: "upstream error" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+    const mixId = encodeId({ s: "kw", i: "audit-mix-1", d: 200 });
+    assert.equal((await worker.fetch(new Request(`https://example.workers.dev/stream/${mixId}`))).status, 404);
+    const mixSnap = getMirrorSnapshot().kw;
+    assert.equal(mixSnap.find((m) => m.mirror === "kxwa")?.failures, 1);
+    assert.equal(mixSnap.find((m) => m.mirror === "nxinxz")?.failures, 1);
+    assert.equal(mixSnap.find((m) => m.mirror === "haitangw")?.endpointBroken, false);
+    assert.equal(mixSnap.find((m) => m.mirror === "haitangw")?.coolingDown, false);
+
+    resetSourceMetrics();
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("yy.kxwa.top")) {
+        return new Response(
+          JSON.stringify({ code: 200, br: 128000, url: "https://m701.music.126.net/lossy/128.mp3" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("api.bileizhen.top")) {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://m701.music.126.net/lossy/320.mp3" },
+        });
+      }
+      return new Response(JSON.stringify({ code: 200, url: "" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const bestLossyId = encodeId({ s: "gd", i: "best-lossy-1", d: 200 });
+    const bestLossyRes = await worker.fetch(new Request(`https://example.workers.dev/stream/${bestLossyId}`));
+    assert.equal(bestLossyRes.status, 200);
+    const bestLossyJson = await bestLossyRes.json();
+    assert.equal(bestLossyJson.url, "https://m701.music.126.net/lossy/320.mp3");
+    assert.equal(bestLossyJson.bitrate, 320);
+
+    // 6. Auto quality tier mapping, Kuwo album artwork, and top-2 distinct fast-source prewarming
+    assert.deepEqual(parseQualityMode("auto", "HI_RES_LOSSLESS"), { preferFastCd: false, strictOnly: false });
+    assert.deepEqual(parseQualityMode("auto", "LOSSLESS"), { preferFastCd: true, strictOnly: false });
+    assert.deepEqual(parseQualityMode("", "HI_RES_LOSSLESS"), { preferFastCd: false, strictOnly: false });
+    assert.deepEqual(parseQualityMode("lossless", "HI_RES_LOSSLESS"), { preferFastCd: true, strictOnly: false });
+    const manifestJson = await (await worker.fetch(new Request("https://example.workers.dev/manifest.json"))).json();
+    assert.equal(manifestJson.settings[0].default, "auto");
+    assert.equal(manifestJson.settings[0].options[0].value, "auto");
+
+    resetSourceMetrics();
+    const seenTierQualities = [];
+    const prewarmedHosts = new Set();
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("music.163.com/api/cloudsearch/pc")) {
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            result: {
+              songCount: 1,
+              songs: [{ id: 980101, name: "Aurora Prelude", ar: [{ name: "Demo Ensemble" }], al: { name: "Aurora" }, dt: 210000 }],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("search.kuwo.cn/r.s")) {
+        return new Response(
+          "{'abslist':[{'DC_TARGETID':'980201','SONGNAME':'Aurora Prelude','ARTIST':'Demo Ensemble','ALBUM':'Aurora','DURATION':'210','FORMATS':'ALFLAC','MINFO':'format:flac,size:24.0Mb','web_albumpic_short':'120/s4s12/34/980201.jpg'},{'DC_TARGETID':'980202','SONGNAME':'Aurora Prelude (Acoustic)','ARTIST':'Demo Ensemble','ALBUM':'Aurora','DURATION':'215','FORMATS':'ALFLAC','MINFO':'format:flac,size:24.0Mb','web_albumpic_short':'../evil.jpg'}]}",
+          { status: 200, headers: { "content-type": "text/plain" } },
+        );
+      }
+      if (u.includes("yy.kxwa.top/lx/api/?source=wy")) {
+        const qParam = new URL(u).searchParams.get("quality");
+        seenTierQualities.push(qParam);
+        prewarmedHosts.add("gd");
+        return new Response(
+          JSON.stringify({ code: 200, url: `https://m801.music.126.net/prewarm/${qParam}.flac` }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("yy.kxwa.top/lx/api/?source=kw")) {
+        prewarmedHosts.add("kw");
+        return new Response(
+          JSON.stringify({ code: 200, url: "https://bd-lv.kuwo.cn/prewarm/980201.flac" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("tracks.monochrome.st/track/")) {
+        prewarmedHosts.add("mono");
+      }
+      if (u.includes("music.126.net/prewarm/") || u.includes("bd-lv.kuwo.cn/prewarm/")) {
+        return new Response(flac16, {
+          status: 206,
+          headers: { "content-type": "audio/flac", "content-range": "bytes 0-25/24000000" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+    const pendingBg = [];
+    const bgCtx = { waitUntil: (p) => pendingBg.push(p) };
+    const autoSearchRes = await worker.fetch(
+      new Request("https://example.workers.dev/search?q=aurora+prelude+demo+ensemble&quality=auto&tier=HI_RES_LOSSLESS"),
+      {},
+      bgCtx,
+    );
+    await Promise.allSettled(pendingBg);
+    const autoSearchJson = await autoSearchRes.json();
+    const kwHit = autoSearchJson.tracks.find((t) => decodeId(t.id).i === "980201");
+    const kwBadPic = autoSearchJson.tracks.find((t) => decodeId(t.id).i === "980202");
+    assert.equal(kwHit?.artworkURL, "https://img4.kuwo.cn/star/albumcover/300/s4s12/34/980201.jpg");
+    assert.equal(kwBadPic?.artworkURL, undefined);
+    // Both gd and kw were prewarmed in background (never mono), and auto+HI_RES_LOSSLESS requested hires!
+    assert.equal(prewarmedHosts.has("gd"), true);
+    assert.equal(prewarmedHosts.has("kw"), true);
+    assert.equal(prewarmedHosts.has("mono"), false);
+    assert.ok(seenTierQualities.includes("hires"));
+
+    // 7. Second-pass audit regressions: redirect mirror HTTP 200 {"status":"error","code":429} fails mirror;
+    //    degenerate Kuwo pic "/" rejected with fallback to hts_MVPIC; prewarm caps mirrors to top 2.
+    resetSourceMetrics();
+    let jfjtHitDuringPrewarm = false;
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("api.bileizhen.top")) {
+        return new Response(JSON.stringify({ status: "error", code: 429 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (u.includes("dm.jfjt.cc")) {
+        jfjtHitDuringPrewarm = true;
+        return new Response(null, { status: 500 });
+      }
+      if (u.includes("search.kuwo.cn/r.s")) {
+        return new Response(
+          "{'abslist':[{'DC_TARGETID':'980301','SONGNAME':'Solstice Waltz','ARTIST':'Demo Trio','ALBUM':'Solstice','DURATION':'200','FORMATS':'ALFLAC','MINFO':'format:flac,size:22.0Mb','web_albumpic_short':'///','hts_MVPIC':'https://img4.kuwo.cn/star/albumcover/300/s1/2/980301.jpg'}]}",
+          { status: 200, headers: { "content-type": "text/plain" } },
+        );
+      }
+      if (u.includes("music.163.com/api/cloudsearch/pc")) {
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            result: {
+              songCount: 1,
+              songs: [{ id: 980302, name: "Solstice Waltz", ar: [{ name: "Demo Trio" }], al: { name: "Solstice" }, dt: 200000 }],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(null, { status: 500 });
+    };
+    const bg2 = [];
+    const audit2Search = await worker.fetch(
+      new Request("https://example.workers.dev/search?q=solstice+waltz+demo+trio"),
+      {},
+      { waitUntil: (p) => bg2.push(p) },
+    );
+    await Promise.allSettled(bg2);
+    const audit2Json = await audit2Search.json();
+    const kwFallbackArt = audit2Json.tracks.find((t) => decodeId(t.id).i === "980301");
+    assert.equal(kwFallbackArt?.artworkURL, "https://img4.kuwo.cn/star/albumcover/300/s1/2/980301.jpg");
+    assert.equal(jfjtHitDuringPrewarm, false);
+    assert.equal(getMirrorSnapshot().gd.find((m) => m.mirror === "bileizhen")?.failures, 1);
+
+    // 8. Late-settled Kuwo Latin track (past kwGraceMs) retained when gd has wrong-artist match;
+    //    Monochrome CJK bridge rescues short-cut JP queries when Kuwo/Deezer/iTunes miss and unifies mono into fb.
+    resetSourceMetrics();
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("music.163.com/api/cloudsearch/pc")) {
+        const s = new URL(u).searchParams.get("s") || "";
+        if (s.includes("スカイウィング")) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              result: {
+                songCount: 2,
+                songs: [
+                  // Native kana artist ("デモトリオ") + matching 218s runtime MUST unify with Mono romaji artist ("Demo Trio")!
+                  { id: 981101, name: "スカイウィング", ar: [{ name: "デモトリオ" }], al: { name: "スカイウィング" }, dt: 218000 },
+                  // Unrelated artist with far-off duration (140s) must NOT falsely bridge!
+                  { id: 981102, name: "スカイウィング", ar: [{ name: "別の歌手" }], al: { name: "Other" }, dt: 140000 },
+                ],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (s.includes("sky wing")) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              result: {
+                songCount: 1,
+                songs: [{ id: 981199, name: "Sky Wing", ar: [{ name: "Demo Trio" }], al: { name: "Short" }, dt: 91000 }],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            result: {
+              songCount: 1,
+              songs: [{ id: 981299, name: "Bright Day", ar: [{ name: "Wrong Artist" }], al: { name: "Other" }, dt: 207000 }],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("tracks.monochrome.st/search/tracks") && u.includes("sky")) {
+        return new Response(
+          JSON.stringify({
+            tracks: [{ id: "mono-981", title: "スカイウィング", artistNames: ["Demo Trio"], duration: 218 }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("search.kuwo.cn/r.s") && u.includes("bright")) {
+        await new Promise((r) => setTimeout(r, 1700));
+        return new Response(
+          "{'abslist':[{'DC_TARGETID':'981201','SONGNAME':'Bright Day (Explicit)','ARTIST':'D.E.M.','ALBUM':'Demo EP','DURATION':'176','FORMATS':'ALFLAC','MINFO':'format:flac,size:19.0Mb'}]}",
+          { status: 200, headers: { "content-type": "text/plain" } },
+        );
+      }
+      return new Response(null, { status: 403 });
+    };
+    const monoBridgeRes = await worker.fetch(
+      new Request("https://example.workers.dev/search?q=sky+wing+demo+trio&quality=auto&tier=LOSSLESS"),
+    );
+    const monoBridgeJson = await monoBridgeRes.json();
+    assert.equal(decodeId(monoBridgeJson.tracks[0].id).s, "gd");
+    assert.equal(decodeId(monoBridgeJson.tracks[0].id).i, "981101");
+    assert.equal(monoBridgeJson.tracks[0].title, "スカイウィング - sky wing");
+    assert.equal(monoBridgeJson.tracks[0].artist, "Demo Trio");
+    assert.equal(monoBridgeJson.tracks[0].duration, 218);
+    assert.deepEqual(decodeId(monoBridgeJson.tracks[0].id).fb.map((f) => f.s), ["mono"]);
+    const unrelatedCjk = monoBridgeJson.tracks.find((t) => decodeId(t.id).i === "981102");
+    if (unrelatedCjk) {
+      assert.equal(unrelatedCjk.title, "スカイウィング");
+    }
+
+    const lateKwRes = await worker.fetch(
+      new Request("https://example.workers.dev/search?q=bright+day+d.e.m.&quality=auto&tier=LOSSLESS"),
+    );
+    const lateKwJson = await lateKwRes.json();
+    assert.equal(decodeId(lateKwJson.tracks[0].id).s, "kw");
+    assert.equal(lateKwJson.tracks[0].title, "Bright Day (Explicit)");
+    assert.equal(lateKwJson.tracks[0].artist, "D.E.M.");
+
+    // 9. Bilingual title+artist params (BitChord-X exact shape): native-kana gd/kw rows unify with
+    //    romaji-artist mono rows BEFORE ranking so fast gd wins slot #0 with fb=[kw, mono].
+    resetSourceMetrics();
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("music.163.com/api/cloudsearch/pc")) {
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            result: {
+              songCount: 2,
+              songs: [
+                { id: 982101, name: "スターウェイブ", ar: [{ name: "デモトリオ" }], al: { name: "スターウェイブ" }, dt: 218000 },
+                { id: 982102, name: "スターウェイブ", ar: [{ name: "デモトリオ" }], al: { name: "Live Tour" }, dt: 229000 },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("search.kuwo.cn/r.s")) {
+        return new Response(
+          "{'abslist':[{'DC_TARGETID':'982201','SONGNAME':'スターウェイブ','ARTIST':'デモトリオ','ALBUM':'スターウェイブ','DURATION':'218','FORMATS':'ALFLAC','MINFO':'format:flac,size:26.0Mb'}]}",
+          { status: 200, headers: { "content-type": "text/plain" } },
+        );
+      }
+      if (u.includes("tracks.monochrome.st/search/tracks")) {
+        return new Response(
+          JSON.stringify({
+            tracks: [{ id: "mono-982", title: "スターウェイブ", artistNames: ["Demo Trio"], duration: 216 }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    };
+    const biExactRes = await worker.fetch(
+      new Request(
+        `https://example.workers.dev/search?q=${encodeURIComponent("star wave demo trio")}&title=${encodeURIComponent("スターウェイブ - Star Wave")}&artist=${encodeURIComponent("Demo Trio")}&quality=auto&tier=LOSSLESS`,
+      ),
+    );
+    const biExactJson = await biExactRes.json();
+    assert.equal(decodeId(biExactJson.tracks[0].id).s, "gd");
+    assert.equal(decodeId(biExactJson.tracks[0].id).i, "982101");
+    assert.equal(biExactJson.tracks[0].title, "スターウェイブ - Star Wave");
+    assert.equal(biExactJson.tracks[0].artist, "Demo Trio");
+    assert.deepEqual(decodeId(biExactJson.tracks[0].id).fb.map((f) => f.s), ["kw", "mono"]);
+
+    // Reversed "Latin (CJK)" title must keep bridged full-length studio cut ahead of 91s Latin cut,
+    // and a clean Latin-titled mono track prevents homonymous wrong-artist CJK tracks from hijacking!
+    const biRevRes = await worker.fetch(
+      new Request(
+        `https://example.workers.dev/search?q=${encodeURIComponent("star wave demo trio")}&title=${encodeURIComponent("Star Wave (スターウェイブ)")}&artist=${encodeURIComponent("Demo Trio")}&quality=auto&tier=LOSSLESS`,
+      ),
+    );
+    const biRevJson = await biRevRes.json();
+    assert.equal(decodeId(biRevJson.tracks[0].id).i, "982101");
+    assert.equal(biRevJson.tracks[0].title, "スターウェイブ - Star Wave");
   } finally {
     globalThis.fetch = origFetch;
     resetSourceMetrics();
