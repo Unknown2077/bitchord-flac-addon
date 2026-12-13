@@ -35,7 +35,7 @@
 ```mermaid
 flowchart LR
     Client["BitChord Client"] --> Search["GET /search"]
-    Search --> Wave1["Parallel Catalog Search (NetEase, Kuwo, Monochrome, Archive, PM)"]
+    Search --> Wave1["Parallel Catalog Search (NetEase, Kuwo, Kugou, Archive, optional Mono/PM)"]
     Wave1 --> Bridge{"Direct CDN Miss or Short Cut?"}
     Bridge -- "Yes (Latin Query)" --> Meta["Cross-Script Metadata Bridge (Deezer JA+EN / iTunes JP+US)"]
     Meta --> Wave2["Targeted CJK Catalog Lookup"]
@@ -104,8 +104,9 @@ Enabled out of the box and routed automatically by live latency and health:
 | --- | --- | --- | --- |
 | **NetEase** | 16-bit / 24-bit FLAC | Direct CDN | Metadata, artwork, and hedged multi-host non-CF resolver pool with per-mirror health tracking. |
 | **Kuwo** | 16-bit FLAC | Direct CDN | Independent catalog with cover artwork, `SONGNAME` take-marker preservation, and hedged multi-host resolver failover. |
-| **Monochrome** | 16-bit / 24-bit FLAC | Direct Stream | Secondary lossless catalog with automatic rate-limit isolation. |
+| **Kugou** | 16-bit / 24-bit FLAC | Direct CDN | Secondary direct-CDN FLAC catalog (`sqhash`-gated with 400px artwork and automatic `hires -> flac` fallback). |
 | **Internet Archive** | 16-bit / 24-bit FLAC | Direct CDN | Archived albums, public-domain classics, and live recordings. |
+| **Monochrome** *(optional)* | 16-bit / 24-bit FLAC | Direct Stream | Enabled only when `MONO_BASE` is set to an unauthenticated self-hosted `hifi-api` instance. |
 | **PencariMusic** *(optional)* | 16-bit / 24-bit FLAC | Self-healing Range Proxy | Enabled only when `PENCARI_BASE` is set. |
 
 ### Cross-Script Metadata Bridges *(Metadata Only)*
@@ -124,6 +125,7 @@ Copy [.dev.vars.example](.dev.vars.example) to `.dev.vars` for local development
 | Variable | Required | Purpose |
 | --- | --- | --- |
 | `ADDON_SECRET` | No | Locks all routes behind `/YOUR_SECRET/...` so only you can access your Worker. |
+| `MONO_BASE` | No | Enables the optional Monochrome / self-hosted `hifi-api` source (disabled when unset). |
 | `PENCARI_BASE` | No | Enables the optional PencariMusic fallback source and self-healing Range proxy. |
 
 <details>
@@ -133,9 +135,9 @@ All defaults are documented in [.dev.vars.example](.dev.vars.example).
 
 | Variable(s) | Purpose |
 | --- | --- |
-| `MONO_BASE`, `GD_BASE`, `NETEASE_SEARCH_URL`, `KUWO_SEARCH_URL`, `ARCHIVE_BASE` | Override primary catalog search or stream upstream URLs. |
+| `GD_BASE`, `NETEASE_SEARCH_URL`, `KUWO_SEARCH_URL`, `KUGOU_SEARCH_URL`, `ARCHIVE_BASE` | Override primary catalog search or stream upstream URLs. |
 | `DEEZER_BASE`, `ITUNES_BASE` | Override cross-script metadata bridge endpoints. |
-| `NETEASE_KXWA_BASE`, `NETEASE_BILEIZHEN_BASE`, `NETEASE_JFJT_BASE`, `NETEASE_QIJIEYA_BASE`, `KUWO_HAITANGW_BASE`, `KUWO_NXINXZ_BASE` | Override NetEase and Kuwo stream resolver pool hosts. |
+| `NETEASE_KXWA_BASE`, `NETEASE_BILEIZHEN_BASE`, `NETEASE_JFJT_BASE`, `NETEASE_QIJIEYA_BASE`, `KUWO_HAITANGW_BASE`, `KUWO_NXINXZ_BASE`, `KUGOU_KXWA_BASE` | Override NetEase, Kuwo, and Kugou stream resolver pool hosts. |
 
 </details>
 

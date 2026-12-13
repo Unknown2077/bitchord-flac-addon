@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import worker, {
   cachedSwr,
+  cleanKugouArtist,
   cleanKuwoArtist,
   cleanKuwoTitle,
   cleanSearchQuery,
@@ -112,9 +113,10 @@ test("Lossy / 404 catalog probes on Monochrome must NOT open its circuit breaker
         status: 206,
         headers: { "content-type": "audio/mp4", "content-range": "bytes 0-31/3200000" },
       });
+    const monoEnv = { MONO_BASE: "https://tracks.monochrome.st" };
     for (let i = 0; i < 3; i += 1) {
       const id = encodeId({ s: "mono", i: `lossy-${i}`, d: 200 });
-      const res = await worker.fetch(new Request(`https://example.workers.dev/stream/${id}`));
+      const res = await worker.fetch(new Request(`https://example.workers.dev/stream/${id}`), monoEnv);
       assert.equal(res.status, 404);
     }
     assert.equal(isCircuitOpen("mono"), false);
@@ -392,11 +394,11 @@ test("validation, secret prefix, path traversal, empty relevance, and 3h Archive
   assert.equal(await headMan.text(), "");
 });
 
-test("v1.1.4 manifest ETag 304, unknown stream 404, and FLAC-first source ranking", async () => {
+test("v1.1.5 manifest ETag 304, unknown stream 404, and FLAC-first source ranking", async () => {
   resetSourceMetrics();
   const manRes = await worker.fetch(new Request("https://example.workers.dev/manifest.json"));
   const etag = manRes.headers.get("etag");
-  assert.equal(etag, '"v1.1.4"');
+  assert.equal(etag, '"v1.1.5"');
   const manJson = await manRes.json();
   assert.equal(manJson.name, "Lossless FLAC");
   const notMod = await worker.fetch(
@@ -409,9 +411,10 @@ test("v1.1.4 manifest ETag 304, unknown stream 404, and FLAC-first source rankin
   const unknownRes = await worker.fetch(new Request("https://example.workers.dev/stream/nonexistent-id"));
   assert.equal(unknownRes.status, 404);
 
-  // Source ranking prioritizes unthrottled direct FLAC CDNs: gd < kw < ia < mono < pm
+  // Source ranking prioritizes unthrottled direct FLAC CDNs: gd < kw < kg < ia < mono < pm
   assert.ok(getSourceScore("gd") < getSourceScore("kw"));
-  assert.ok(getSourceScore("kw") < getSourceScore("ia"));
+  assert.ok(getSourceScore("kw") < getSourceScore("kg"));
+  assert.ok(getSourceScore("kg") < getSourceScore("ia"));
   assert.ok(getSourceScore("ia") < getSourceScore("mono"));
   assert.ok(getSourceScore("mono") < getSourceScore("pm"));
 });
@@ -946,10 +949,11 @@ test("E2E worker.fetch for OPTIONS, POST 405, /benchmark, /play/pm (HTML guard +
   const bench = await worker.fetch(new Request("https://example.workers.dev/benchmark"));
   assert.equal(bench.status, 200);
   const benchJson = await bench.json();
-  assert.equal(benchJson.version, "1.1.4");
-  assert.equal(benchJson.ranking.length, 5);
+  assert.equal(benchJson.version, "1.1.5");
+  assert.equal(benchJson.ranking.length, 6);
   assert.ok(Array.isArray(benchJson.mirrors?.gd) && benchJson.mirrors.gd.length === 5);
   assert.ok(Array.isArray(benchJson.mirrors?.kw) && benchJson.mirrors.kw.length === 3);
+  assert.ok(Array.isArray(benchJson.mirrors?.kg) && benchJson.mirrors.kg.length === 1);
 
   const origFetch = globalThis.fetch;
   try {
@@ -1003,7 +1007,7 @@ test("E2E worker.fetch for OPTIONS, POST 405, /benchmark, /play/pm (HTML guard +
       return new Response(null, { status: 404 });
     };
 
-    const pmEnv = { PENCARI_BASE: "https://pm.example/music" };
+    const pmEnv = { PENCARI_BASE: "https://pm.example/music", MONO_BASE: "https://tracks.monochrome.st" };
 
     // Unset PENCARI_BASE disables pm cleanly (404 without tripping pm circuit)
     const noPmRes = await worker.fetch(new Request("https://example.workers.dev/play/pm/pm-ok-id"));
@@ -1400,7 +1404,7 @@ test("best-playable retention, strict FLAC-in-MP4 rejection, half-open decay, HT
       return new Response(null, { status: 404 });
     };
 
-    const pmEnv = { PENCARI_BASE: "https://pm.example/music" };
+    const pmEnv = { PENCARI_BASE: "https://pm.example/music", MONO_BASE: "https://tracks.monochrome.st" };
 
     // H1: Primary HQ retained when fallback fails (returns 200 MP3 instead of 404!)
     const keepId = encodeId({ s: "pm", i: "pm-hq-keep", fb: [{ s: "mono", i: "mono-404" }] });
@@ -1412,8 +1416,14 @@ test("best-playable retention, strict FLAC-in-MP4 rejection, half-open decay, HT
 
     // FLAC-in-MP4 rejected in quality=strict (requires container === "flac"), accepted in lossless
     const mp4FlacId = encodeId({ s: "mono", i: "mono-flac-mp4", d: 200 });
-    assert.equal((await worker.fetch(new Request(`https://example.workers.dev/stream/${mp4FlacId}?quality=strict`))).status, 404);
-    assert.equal((await worker.fetch(new Request(`https://example.workers.dev/stream/${mp4FlacId}?quality=lossless`))).status, 200);
+    assert.equal(
+      (await worker.fetch(new Request(`https://example.workers.dev/stream/${mp4FlacId}?quality=strict`), pmEnv)).status,
+      404,
+    );
+    assert.equal(
+      (await worker.fetch(new Request(`https://example.workers.dev/stream/${mp4FlacId}?quality=lossless`), pmEnv)).status,
+      200,
+    );
 
     // audio/x-flac normalized to audio/flac
     const xflacId = encodeId({ s: "pm", i: "pm-xflac" });
@@ -1562,7 +1572,8 @@ test("best-playable retention, strict FLAC-in-MP4 rejection, half-open decay, HT
       d: 195,
       fb: [{ s: "mono", i: "m-full195", d: 195 }],
     });
-    const resMismatch = await worker.fetch(new Request(`https://example.workers.dev/stream/${mismatchId}`));
+    const monoEnv = { MONO_BASE: "https://tracks.monochrome.st" };
+    const resMismatch = await worker.fetch(new Request(`https://example.workers.dev/stream/${mismatchId}`), monoEnv);
     assert.equal(resMismatch.status, 200);
     assert.equal((await resMismatch.json()).url, "https://tracks.monochrome.st/track/m-full195");
 
@@ -1594,6 +1605,7 @@ test("best-playable retention, strict FLAC-in-MP4 rejection, half-open decay, HT
     };
     const bypassRes = await worker.fetch(
       new Request("https://example.workers.dev/search?q=prelude+in+c+b.a.c.h.&title=Prelude+in+C&artist=B.A.C.H."),
+      monoEnv,
     );
     assert.equal(bypassRes.status, 200);
     const bypassJson = await bypassRes.json();
@@ -2727,6 +2739,7 @@ test("katakana safe words, Kuwo promo boundaries, bridge artist guards, and Deez
     };
     const noHijackRes = await worker.fetch(
       new Request(`https://example.workers.dev/search?quality=lossless&q=${encodeURIComponent("silver sky demo band")}`),
+      { MONO_BASE: "https://tracks.monochrome.st" },
     );
     const noHijackBody = await noHijackRes.json();
     assert.equal(noHijackBody.tracks[0].title, "Silver Sky");
@@ -3093,6 +3106,7 @@ test("katakana safe words, Kuwo promo boundaries, bridge artist guards, and Deez
     };
     const noiseGdRes = await worker.fetch(
       new Request(`https://example.workers.dev/search?quality=lossless&q=${encodeURIComponent("星光ノクターン")}`),
+      { MONO_BASE: "https://tracks.monochrome.st" },
     );
     const noiseGdBody = await noiseGdRes.json();
     assert.equal(noiseGdBody.tracks[0].title, "星光ノクターン");
@@ -3491,8 +3505,10 @@ test("per-mirror health cooldown, hedged racing loser-abort, broken-404 circuit 
       }
       return new Response(null, { status: 403 });
     };
+    const monoEnv = { MONO_BASE: "https://tracks.monochrome.st" };
     const monoBridgeRes = await worker.fetch(
       new Request("https://example.workers.dev/search?q=sky+wing+demo+trio&quality=auto&tier=LOSSLESS"),
+      monoEnv,
     );
     const monoBridgeJson = await monoBridgeRes.json();
     assert.equal(decodeId(monoBridgeJson.tracks[0].id).s, "gd");
@@ -3554,6 +3570,7 @@ test("per-mirror health cooldown, hedged racing loser-abort, broken-404 circuit 
       new Request(
         `https://example.workers.dev/search?q=${encodeURIComponent("star wave demo trio")}&title=${encodeURIComponent("スターウェイブ - Star Wave")}&artist=${encodeURIComponent("Demo Trio")}&quality=auto&tier=LOSSLESS`,
       ),
+      monoEnv,
     );
     const biExactJson = await biExactRes.json();
     assert.equal(decodeId(biExactJson.tracks[0].id).s, "gd");
@@ -3568,10 +3585,373 @@ test("per-mirror health cooldown, hedged racing loser-abort, broken-404 circuit 
       new Request(
         `https://example.workers.dev/search?q=${encodeURIComponent("star wave demo trio")}&title=${encodeURIComponent("Star Wave (スターウェイブ)")}&artist=${encodeURIComponent("Demo Trio")}&quality=auto&tier=LOSSLESS`,
       ),
+      monoEnv,
     );
     const biRevJson = await biRevRes.json();
     assert.equal(decodeId(biRevJson.tracks[0].id).i, "982101");
     assert.equal(biRevJson.tracks[0].title, "スターウェイブ - Star Wave");
+  } finally {
+    globalThis.fetch = origFetch;
+    resetSourceMetrics();
+  }
+});
+
+test("opt-in Monochrome disabled by default and Kugou search, hires->flac retry, 403 cooldown, and selective prewarm", async () => {
+  resetSourceMetrics();
+  assert.equal(cleanKugouArtist("Soloist A、Ensemble B &amp; Friends"), "Soloist A, Ensemble B & Friends");
+  assert.equal(isValidSourceRef({ s: "kg", i: "abcdef0123456789abcdef0123456789", d: 210 }), true);
+  assert.equal(isValidSourceRef({ s: "kg", i: "../bad" }), false);
+
+  const origFetch = globalThis.fetch;
+  try {
+    const flac16 = buildFlacHeader({ sampleRate: 44100, channels: 2, bitDepth: 16, totalSamples: 44100 * 210 });
+    const flac24 = buildFlacHeader({ sampleRate: 96000, channels: 2, bitDepth: 24, totalSamples: 96000 * 210 });
+    const seenUrls = [];
+
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      seenUrls.push(u);
+      if (u.includes("mobiles.kugou.com/api/v3/search/song")) {
+        // Must use %20 encoding, never '+' for spaces!
+        assert.equal(u.includes("keyword=amber%20horizon%20demo%20duo"), true);
+        return new Response(
+          JSON.stringify({
+            status: 1,
+            data: {
+              info: [
+                {
+                  hash: "aa11bb22cc33dd44ee55ff6677889900",
+                  sqhash: "11223344556677889900aabbccddeeff",
+                  sqfilesize: 26_250_000,
+                  duration: 210,
+                  songname: "Amber Horizon - 《Demo Drama》主题曲",
+                  singername: "Demo Duo、Guest Violin",
+                  album_name: "Amber Suite",
+                  trans_param: {
+                    union_cover: "http://imge.kugou.com/stdmusic/{size}/20260101/cover.jpg",
+                  },
+                },
+                {
+                  // MP3-only row (empty sqhash) must be filtered out!
+                  hash: "00001111222233334444555566667777",
+                  sqhash: "",
+                  sqfilesize: 0,
+                  duration: 210,
+                  songname: "Amber Horizon",
+                  singername: "Demo Duo",
+                  album_name: "Lossy Single",
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("yy.kxwa.top/lx/api/?source=kg&songmid=aa11bb22cc33dd44ee55ff6677889900&quality=hires")) {
+        // Simulate kxwa silent downgrade to 128k MP3 when track only has 16-bit FLAC.
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            format: "mp3",
+            quality: "hires",
+            br: 128,
+            url: "https://fsandroid.tx.kugou.com/down/fallback128.mp3",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("yy.kxwa.top/lx/api/?source=kg&songmid=aa11bb22cc33dd44ee55ff6677889900&quality=flac")) {
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            format: "flac",
+            quality: "flac",
+            br: 980,
+            url: "https://fsandroid.tx.kugou.com/down/amber_16.flac",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u === "https://fsandroid.tx.kugou.com/down/amber_16.flac") {
+        return new Response(flac16, {
+          status: 206,
+          headers: { "content-type": "audio/flac", "content-range": "bytes 0-25/26250000" },
+        });
+      }
+      if (u.includes("yy.kxwa.top/lx/api/?source=kg&songmid=hr99887766554433221100ffeeddccbb&quality=hires")) {
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            format: "flac",
+            quality: "hires",
+            br: 2800,
+            url: "https://fsandroid.tx.kugou.com/down/amber_24.flac",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u === "https://fsandroid.tx.kugou.com/down/amber_24.flac") {
+        return new Response(flac24, {
+          status: 206,
+          headers: { "content-type": "audio/flac", "content-range": "bytes 0-25/73500000" },
+        });
+      }
+      if (u.includes("yy.kxwa.top/lx/api/?source=kg&songmid=authgated403hash0000000000000000")) {
+        return new Response(JSON.stringify({ code: 403, message: "该音源仅对认证用户开放" }), {
+          status: 403,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    // 1. Default env: Monochrome makes zero requests on /search and returns 404 on /stream/{mono}.
+    const monoDisabledStream = await worker.fetch(
+      new Request(`https://example.workers.dev/stream/${encodeId({ s: "mono", i: "m-disabled", d: 200 })}`),
+    );
+    assert.equal(monoDisabledStream.status, 404);
+    assert.equal(seenUrls.some((u) => u.includes("monochrome")), false);
+
+    // 2. Kugou search returns sqhash-gated track with 400px HTTPS artwork and prewarms when rank #0.
+    const waitTasks = [];
+    const ctx = { waitUntil: (p) => waitTasks.push(p) };
+    const kgSearchRes = await worker.fetch(
+      new Request("https://example.workers.dev/search?q=amber+horizon+demo+duo&quality=auto&tier=LOSSLESS"),
+      {},
+      ctx,
+    );
+    assert.equal(kgSearchRes.status, 200);
+    const kgSearchJson = await kgSearchRes.json();
+    await Promise.allSettled(waitTasks);
+    assert.equal(seenUrls.some((u) => u.includes("monochrome")), false);
+    assert.equal(kgSearchJson.tracks.length, 1);
+    assert.equal(decodeId(kgSearchJson.tracks[0].id).s, "kg");
+    assert.equal(kgSearchJson.tracks[0].title, "Amber Horizon");
+    assert.equal(kgSearchJson.tracks[0].artist, "Demo Duo, Guest Violin");
+    assert.equal(kgSearchJson.tracks[0].artworkURL, "https://imge.kugou.com/stdmusic/400/20260101/cover.jpg");
+    // Prewarmed rank #0 kg track in auto/LOSSLESS mode using quality=flac directly!
+    assert.equal(
+      seenUrls.some((u) => u.includes("source=kg&songmid=aa11bb22cc33dd44ee55ff6677889900&quality=flac")),
+      true,
+    );
+
+    // 3. quality=hires retries quality=flac when kxwa silently downgrades to 128k MP3.
+    const kgHiresFallbackId = encodeId({ s: "kg", i: "aa11bb22cc33dd44ee55ff6677889900", d: 210 });
+    const kgFallbackRes = await worker.fetch(
+      new Request(`https://example.workers.dev/stream/${kgHiresFallbackId}?quality=hires`),
+    );
+    assert.equal(kgFallbackRes.status, 200);
+    const kgFallbackJson = await kgFallbackRes.json();
+    assert.equal(kgFallbackJson.url, "https://fsandroid.tx.kugou.com/down/amber_16.flac");
+    assert.equal(kgFallbackJson.codec, "flac");
+    assert.equal(kgFallbackJson.bitDepth, 16);
+
+    // 4. True 24-bit/96kHz Hi-Res stream resolves directly on quality=hires.
+    const kgHiResId = encodeId({ s: "kg", i: "hr99887766554433221100ffeeddccbb", d: 210 });
+    const kgHiResRes = await worker.fetch(
+      new Request(`https://example.workers.dev/stream/${kgHiResId}?quality=hires`),
+    );
+    assert.equal(kgHiResRes.status, 200);
+    const kgHiResJson = await kgHiResRes.json();
+    assert.equal(kgHiResJson.url, "https://fsandroid.tx.kugou.com/down/amber_24.flac");
+    assert.equal(kgHiResJson.bitDepth, 24);
+    assert.equal(kgHiResJson.sampleRate, 96000);
+
+    // 5. Selective prewarm: when gd wins rank #0 and kg is #2, kg MUST NOT be prewarmed (preserves kxwa QPS).
+    resetSourceMetrics();
+    const seenPrewarm = [];
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      seenPrewarm.push(u);
+      if (u.includes("music.163.com/api/cloudsearch/pc")) {
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            result: {
+              songCount: 1,
+              songs: [{ id: 977001, name: "Velvet Echo", ar: [{ name: "Demo Quintet" }], al: { name: "Velvet" }, dt: 210000 }],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("mobiles.kugou.com/api/v3/search/song")) {
+        return new Response(
+          JSON.stringify({
+            status: 1,
+            data: {
+              info: [
+                {
+                  hash: "cc99887766554433221100aabbccddee",
+                  sqhash: "dd00112233445566778899aabbccddee",
+                  sqfilesize: 25_000_000,
+                  duration: 210,
+                  songname: "Velvet Echo",
+                  singername: "Demo Quintet",
+                  album_name: "Velvet",
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    };
+    const pwTasks = [];
+    const pwRes = await worker.fetch(
+      new Request("https://example.workers.dev/search?q=velvet+echo+demo+quintet&quality=lossless"),
+      {},
+      { waitUntil: (p) => pwTasks.push(p) },
+    );
+    const pwJson = await pwRes.json();
+    await Promise.allSettled(pwTasks);
+    assert.equal(decodeId(pwJson.tracks[0].id).s, "gd");
+    assert.deepEqual(decodeId(pwJson.tracks[0].id).fb.map((f) => f.s), ["kg"]);
+    assert.equal(seenPrewarm.some((u) => u.includes("source=kg")), false);
+
+    // 6. Auth-gated 403 on kxwa marks kg:kxwa broken/coolingDown cleanly, and subsequent prewarm skips cooling mirror.
+    resetSourceMetrics();
+    let kxwaHits = 0;
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("source=kg")) {
+        kxwaHits += 1;
+        return new Response(JSON.stringify({ code: 403, message: "该音源仅对认证用户开放" }), {
+          status: 403,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (u.includes("mobiles.kugou.com/api/v3/search/song")) {
+        return new Response(
+          JSON.stringify({
+            status: 1,
+            data: {
+              info: [
+                {
+                  hash: "cool11223344556677889900aabbccdd",
+                  sqhash: "cool99887766554433221100ffeeddcc",
+                  sqfilesize: 24_000_000,
+                  duration: 210,
+                  songname: "Cool Check",
+                  singername: "Demo Trio",
+                  album_name: "Cool Album",
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    };
+    const gatedId = encodeId({ s: "kg", i: "authgated403hash0000000000000000", d: 210 });
+    const gatedRes = await worker.fetch(new Request(`https://example.workers.dev/stream/${gatedId}?quality=lossless`));
+    assert.equal(gatedRes.status, 404);
+    assert.equal(isMirrorCoolingDown("kg", "kxwa"), true);
+    const kgSnap = getMirrorSnapshot().kg[0];
+    assert.equal(kgSnap.mirror, "kxwa");
+    assert.equal(kgSnap.endpointBroken, true);
+    const hitsAfterGate = kxwaHits;
+    const coolTasks = [];
+    await worker.fetch(
+      new Request("https://example.workers.dev/search?q=cool+check+demo+trio&quality=lossless"),
+      {},
+      { waitUntil: (p) => coolTasks.push(p) },
+    );
+    await Promise.allSettled(coolTasks);
+    assert.equal(kxwaHits, hitsAfterGate);
+
+    // 7. Encrypted .kgm response triggers hires->flac retry (rejected as unplayable, never cached as FLAC),
+    //    while 503 server errors in hires mode do NOT fire a redundant flac retry.
+    resetSourceMetrics();
+    const retryCalls = [];
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      retryCalls.push(u);
+      if (u.includes("songmid=kgmtest1111111111111111111111111&quality=hires")) {
+        return new Response(
+          JSON.stringify({ code: 200, format: "kgm", url: "https://fsandroid.tx.kugou.com/down/drm.kgm" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("songmid=kgmtest1111111111111111111111111&quality=flac")) {
+        return new Response(
+          JSON.stringify({ code: 200, format: "flac", br: 960, url: "https://fsandroid.tx.kugou.com/down/clean.flac" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u === "https://fsandroid.tx.kugou.com/down/clean.flac") {
+        return new Response(flac16, {
+          status: 206,
+          headers: { "content-type": "audio/flac", "content-range": "bytes 0-25/26250000" },
+        });
+      }
+      if (u.includes("songmid=err503test2222222222222222222222")) {
+        return new Response(null, { status: 503 });
+      }
+      return new Response(null, { status: 404 });
+    };
+    const kgmRes = await worker.fetch(
+      new Request(
+        `https://example.workers.dev/stream/${encodeId({ s: "kg", i: "kgmtest1111111111111111111111111", d: 210 })}?quality=hires`,
+      ),
+    );
+    assert.equal(kgmRes.status, 200);
+    assert.equal((await kgmRes.json()).url, "https://fsandroid.tx.kugou.com/down/clean.flac");
+    assert.equal(retryCalls.some((u) => u.includes("drm.kgm")), false);
+
+    const before503 = retryCalls.length;
+    const err503Res = await worker.fetch(
+      new Request(
+        `https://example.workers.dev/stream/${encodeId({ s: "kg", i: "err503test2222222222222222222222", d: 210 })}?quality=hires`,
+      ),
+    );
+    assert.equal(err503Res.status, 404);
+    const err503Calls = retryCalls.slice(before503);
+    assert.equal(err503Calls.length, 1);
+    assert.equal(err503Calls[0].includes("quality=hires"), true);
+
+    // 8. Disabled mono in /stream fb chain is filtered out before circuit-bypass slots.
+    resetSourceMetrics();
+    recordSourceLatency("mono", 300, false, 401, null, "stream");
+    recordSourceLatency("mono", 300, false, 401, null, "stream");
+    recordSourceLatency("gd", 500, false, 500, null, "stream");
+    recordSourceLatency("gd", 500, false, 500, null, "stream");
+    recordSourceLatency("kw", 500, false, 500, null, "stream");
+    recordSourceLatency("kw", 500, false, 500, null, "stream");
+    recordSourceLatency("kg", 500, false, 500, null, "stream");
+    recordSourceLatency("kg", 500, false, 500, null, "stream");
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("source=kg&songmid=bypasskg333333333333333333333333")) {
+        return new Response(
+          JSON.stringify({ code: 200, format: "flac", br: 980, url: "https://fsandroid.tx.kugou.com/down/bypass.flac" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u === "https://fsandroid.tx.kugou.com/down/bypass.flac") {
+        return new Response(flac16, {
+          status: 206,
+          headers: { "content-type": "audio/flac", "content-range": "bytes 0-25/26250000" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+    const bypassChainId = encodeId({
+      s: "mono",
+      i: "m-dead",
+      d: 210,
+      fb: [
+        { s: "gd", i: "999999", d: 210 },
+        { s: "kg", i: "bypasskg333333333333333333333333", d: 210 },
+      ],
+    });
+    const bypassChainRes = await worker.fetch(
+      new Request(`https://example.workers.dev/stream/${bypassChainId}?quality=lossless`),
+    );
+    assert.equal(bypassChainRes.status, 200);
+    assert.equal((await bypassChainRes.json()).url, "https://fsandroid.tx.kugou.com/down/bypass.flac");
   } finally {
     globalThis.fetch = origFetch;
     resetSourceMetrics();

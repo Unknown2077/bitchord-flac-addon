@@ -8,8 +8,10 @@
 # Optional: enable PencariMusic fallback source (disabled when unset)
 # PENCARI_BASE=https://your-pencari-endpoint.example/music
 
+# Optional: enable a self-hosted unauthenticated Monochrome/hifi-api mirror (disabled when unset)
+# MONO_BASE=https://your-hifi-api.example
+
 # Optional upstream base URL overrides (defaults shown)
-# MONO_BASE=https://tracks.monochrome.st
 # NETEASE_SEARCH_URL=https://music.163.com/api/cloudsearch/pc
 # NETEASE_KXWA_BASE=https://yy.kxwa.top/lx/api
 # NETEASE_BILEIZHEN_BASE=https://api.bileizhen.top/api/netease
@@ -19,6 +21,8 @@
 # KUWO_SEARCH_URL=https://search.kuwo.cn/r.s
 # KUWO_HAITANGW_BASE=https://musicapi.haitangw.net/music/kw.php
 # KUWO_NXINXZ_BASE=https://music.nxinxz.com/kw.php
+# KUGOU_SEARCH_URL=https://mobiles.kugou.com/api/v3/search/song
+# KUGOU_KXWA_BASE=https://yy.kxwa.top/lx/api
 # ARCHIVE_BASE=https://archive.org
 # DEEZER_BASE=https://api.deezer.com
 # ITUNES_BASE=https://itunes.apple.com

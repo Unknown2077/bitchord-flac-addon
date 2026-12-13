@@ -1,6 +1,6 @@
-// BitChord addon: Speed-Benchmarked Lossless FLAC Aggregator (v1.1.4)
+// BitChord addon: Speed-Benchmarked Lossless FLAC Aggregator (v1.1.5)
 // - Pure Lossless FLAC priority (strict mode guarantees verified .flac container)
-// - Best-playable multi-source failover across 5 sources (gd -> kw -> ia -> mono -> pm)
+// - Best-playable multi-source failover across 6 sources (gd -> kw -> kg -> ia -> optional mono -> optional pm)
 // - Half-open circuit breakers + strict Cloudflare Workers IoContext isolation
 // - Chunk-by-chunk backpressure /play/pm/{id} proxy with single-stream workers.dev fast path,
 //   FixedLengthStream, Content-Range reconciliation, and windowed 1.28 Mbps watchdog
@@ -9,7 +9,7 @@
 const MANIFEST = {
   id: "dev.unknown2077.flac",
   name: "Lossless FLAC",
-  version: "1.1.4",
+  version: "1.1.5",
   resources: ["search", "stream"],
   allowDownloads: 1,
   settings: [
@@ -36,7 +36,7 @@ const DEFAULT_GD_BASE = "https://music-api.gdstudio.xyz/api.php";
 const DEFAULT_KUWO_SEARCH_URL = "https://search.kuwo.cn/r.s";
 const DEFAULT_KUWO_HAITANGW_BASE = "https://musicapi.haitangw.net/music/kw.php";
 const DEFAULT_KUWO_NXINXZ_BASE = "https://music.nxinxz.com/kw.php";
-const DEFAULT_MONO_BASE = "https://tracks.monochrome.st";
+const DEFAULT_KUGOU_SEARCH_URL = "https://mobiles.kugou.com/api/v3/search/song";
 const DEFAULT_ARCHIVE_BASE = "https://archive.org";
 const DEFAULT_DEEZER_BASE = "https://api.deezer.com";
 const DEFAULT_ITUNES_BASE = "https://itunes.apple.com";
@@ -154,7 +154,7 @@ const SOFT_PENALTY_TAG_REGEXES = [
 ];
 const PENALTY_TAG_REGEXES = [...HARD_PENALTY_TAG_REGEXES, ...SOFT_PENALTY_TAG_REGEXES];
 
-const KNOWN_SOURCES = ["gd", "kw", "ia", "mono", "pm"];
+const KNOWN_SOURCES = ["gd", "kw", "kg", "ia", "mono", "pm"];
 
 const CORS_BASE = {
   "access-control-allow-origin": "*",
@@ -178,12 +178,13 @@ function raceWithTimeout(promise, ms, fallbackValue) {
 }
 
 // ── Live Speed Benchmarker + Circuit Breaker ────────────────────────────────
-// Prioritize unthrottled direct FLAC CDNs (`gd` non-CF NetEase pool, `kw` Kuwo CDN, `ia` 17 Mbps)
-// ahead of IP-rate-limited `mono` and Heroku-proxied `pm`.
+// Prioritize unthrottled direct FLAC CDNs (`gd` NetEase pool, `kw` Kuwo CDN, `kg` Kugou CDN, `ia` 17 Mbps)
+// ahead of optional self-hosted `mono` and Heroku-proxied `pm`.
 
 const SEED_LATENCY_MS = {
   gd: 500,
   kw: 1100,
+  kg: 1150,
   ia: 1200,
   mono: 1200,
   pm: 5000,
@@ -192,6 +193,7 @@ const SEED_LATENCY_MS = {
 const STREAM_TIER_BIAS_MS = {
   gd: 200,
   kw: 700,
+  kg: 780,
   ia: 900,
   mono: 1400,
   pm: 3500,
@@ -214,6 +216,9 @@ const MIRROR_CATALOG = {
     { name: "kxwa", seedMs: 550, biasMs: 0 },
     { name: "haitangw", seedMs: 750, biasMs: 150 },
     { name: "nxinxz", seedMs: 1400, biasMs: 500 },
+  ],
+  kg: [
+    { name: "kxwa", seedMs: 550, biasMs: 0 },
   ],
 };
 
@@ -854,7 +859,7 @@ export function isValidSourceRef(ref) {
   if (ref.s === undefined || ref.s === "ia") {
     return typeof ref.f === "string" && ref.f.length > 0 && ref.f.length <= 512;
   }
-  return ref.s === "gd" || ref.s === "kw" || ref.s === "mono" || ref.s === "pm";
+  return ref.s === "gd" || ref.s === "kw" || ref.s === "kg" || ref.s === "mono" || ref.s === "pm";
 }
 
 export function parseQualityMode(param, tier = "") {
@@ -2016,6 +2021,23 @@ async function readErrorPreview(res, maxBytes = 2048) {
   }
 }
 
+async function readJsonResponse(res, t0, signal) {
+  const ms = Date.now() - t0;
+  if (!res.ok) {
+    let data = null;
+    let errorText = "";
+    if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) {
+      const preview = await readErrorPreview(res);
+      data = preview.data;
+      errorText = preview.text;
+    } else {
+      await res.body?.cancel().catch(() => {});
+    }
+    return { ok: false, status: res.status, data, errorText, ms, aborted: Boolean(signal?.aborted) };
+  }
+  return { ok: true, status: res.status, data: await res.json(), errorText: "", ms, aborted: false };
+}
+
 async function fetchJsonWithStatus(url, timeoutMs = 3500, extraHeaders = {}, { signal = null } = {}) {
   const t0 = Date.now();
   const timed = createTimedSignal(timeoutMs, signal);
@@ -2029,20 +2051,7 @@ async function fetchJsonWithStatus(url, timeoutMs = 3500, extraHeaders = {}, { s
       fetch,
       3,
     );
-    const ms = Date.now() - t0;
-    if (!res.ok) {
-      let data = null;
-      let errorText = "";
-      if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) {
-        const preview = await readErrorPreview(res);
-        data = preview.data;
-        errorText = preview.text;
-      } else {
-        await res.body?.cancel().catch(() => {});
-      }
-      return { ok: false, status: res.status, data, errorText, ms, aborted: Boolean(signal?.aborted) };
-    }
-    return { ok: true, status: res.status, data: await res.json(), errorText: "", ms, aborted: false };
+    return await readJsonResponse(res, t0, signal);
   } catch {
     return { ok: false, status: 0, data: null, errorText: "", ms: Date.now() - t0, aborted: Boolean(signal?.aborted) };
   } finally {
@@ -2061,7 +2070,7 @@ function getPencariBase(env) {
 }
 
 function getMonoBase(env) {
-  return getEnvUrl(env, "MONO_BASE", DEFAULT_MONO_BASE);
+  return getEnvUrl(env, "MONO_BASE", "");
 }
 
 function getGdBase(env) {
@@ -2100,6 +2109,14 @@ function getKuwoNxinxzBase(env) {
   return getEnvUrl(env, "KUWO_NXINXZ_BASE", DEFAULT_KUWO_NXINXZ_BASE);
 }
 
+function getKugouSearchUrl(env) {
+  return getEnvUrl(env, "KUGOU_SEARCH_URL", DEFAULT_KUGOU_SEARCH_URL);
+}
+
+function getKugouKxwaBase(env) {
+  return getEnvUrl(env, "KUGOU_KXWA_BASE", getNeteaseKxwaBase(env));
+}
+
 function getArchiveBase(env) {
   return getEnvUrl(env, "ARCHIVE_BASE", DEFAULT_ARCHIVE_BASE);
 }
@@ -2124,8 +2141,8 @@ function isCleanUnencryptedAudio(data, href) {
   const encFlag = String(data?.encrypted ?? "").trim().toLowerCase();
   if (data?.encrypted === true || data?.encrypted === 1 || encFlag === "1" || encFlag === "true") return false;
   if (String(data?.ekey || "").trim().length > 0) return false;
-  if (/^(?:mflac\w*|kwm|ncm|qmc\w*|mgg\w*)$/i.test(String(data?.format || "").trim())) return false;
-  if (/\.(?:kwm|mflac\w*|ncm|qmc\w*|mgg\w*)(\?|$)/i.test(href)) return false;
+  if (/^(?:mflac\w*|kwm|ncm|qmc\w*|mgg\w*|kgm\w*|vpr)$/i.test(String(data?.format || "").trim())) return false;
+  if (/\.(?:kwm|mflac\w*|ncm|qmc\w*|mgg\w*|kgm\w*|vpr)(\?|$)/i.test(href)) return false;
   if (/\/kwdec\.php(?:\?|$)/i.test(href)) return false;
   return true;
 }
@@ -2166,20 +2183,7 @@ async function postJsonWithStatus(url, body, timeoutMs = 3000, extraHeaders = {}
       body: JSON.stringify(body),
       signal: timed.signal,
     });
-    const ms = Date.now() - t0;
-    if (!res.ok) {
-      let data = null;
-      let errorText = "";
-      if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) {
-        const preview = await readErrorPreview(res);
-        data = preview.data;
-        errorText = preview.text;
-      } else {
-        await res.body?.cancel().catch(() => {});
-      }
-      return { ok: false, status: res.status, data, errorText, ms, aborted: Boolean(signal?.aborted) };
-    }
-    return { ok: true, status: res.status, data: await res.json(), errorText: "", ms, aborted: false };
+    return await readJsonResponse(res, t0, signal);
   } catch {
     return { ok: false, status: 0, data: null, errorText: "", ms: Date.now() - t0, aborted: Boolean(signal?.aborted) };
   } finally {
@@ -2408,7 +2412,7 @@ async function runMirrorPool(
     return ca - cb;
   });
 
-  const baseActive = healthy.length > 0 ? healthy : cooling.slice(0, 2);
+  const baseActive = healthy.length > 0 ? healthy : allowLastResort ? cooling.slice(0, 2) : [];
   const active = maxMirrors > 0 ? baseActive.slice(0, maxMirrors) : baseActive;
   const lastResort = allowLastResort && healthy.length > 0 ? cooling.slice(0, 1) : [];
 
@@ -2579,6 +2583,27 @@ async function runMirrorPool(
   return null;
 }
 
+function parseBitrateKbps(rawBr) {
+  const brMatch = /^\s*(\d+)/.exec(String(rawBr ?? ""));
+  const rawNum = brMatch ? Number(brMatch[1]) : 0;
+  return rawNum > 10000 ? Math.round(rawNum / 1000) : rawNum;
+}
+
+function redirectMirrorOutcome(out, buildDoc, { data = null, requireNonLossy = false, elapsedMs = null } = {}) {
+  const ms = elapsedMs ?? out.ms;
+  if (out.href && isCleanUnencryptedAudio(data, out.href) && (!requireNonLossy || !isExplicitLossyUrl(out.href))) {
+    return { doc: buildDoc(out.href), status: 200, ms };
+  }
+  return {
+    doc: null,
+    status: out.status,
+    ms,
+    endpointBroken: out.endpointBroken,
+    catalogMiss: Boolean(out.href) || out.catalogMiss,
+    aborted: out.aborted,
+  };
+}
+
 async function resolveGdNetease(
   id,
   { preferFastCd = false, hasFallback = false, prewarm = false, ctx = null, env = null } = {},
@@ -2587,10 +2612,8 @@ async function resolveGdNetease(
   const totalBudgetMs = prewarm ? 3000 : hasFallback ? 4800 : 8000;
   const fallbackBr = preferFastCd ? 950 : 1800;
   const hasCustomGdBase = getGdBase(env) !== DEFAULT_GD_BASE;
-  const buildDoc = (href, rawBr, extra = {}) => {
-    const brMatch = /^\s*(\d+)/.exec(String(rawBr ?? ""));
-    const rawNum = brMatch ? Number(brMatch[1]) : 0;
-    const parsedBr = rawNum > 10000 ? Math.round(rawNum / 1000) : rawNum;
+  const buildDoc = (href, rawBr = 0, extra = {}) => {
+    const parsedBr = parseBitrateKbps(rawBr);
     const isFlac = isLosslessAudioUrl(href);
     const isLossy = isExplicitLossyUrl(href);
     const br = parsedBr > 0 ? parsedBr : isFlac ? fallbackBr : isLossy ? 320 : fallbackBr;
@@ -2620,19 +2643,8 @@ async function resolveGdNetease(
       run: async (timeout, signal) => {
         const base = getNeteaseBileizhenBase(env);
         const level = preferFastCd ? "lossless" : "hires";
-        const url = `${base}?id=${encId}&level=${level}`;
-        const out = await resolveRedirectMirror(url, base, { timeoutMs: timeout, signal });
-        if (out.href && isCleanUnencryptedAudio(null, out.href)) {
-          return { doc: buildDoc(out.href, 0), status: 200, ms: out.ms };
-        }
-        return {
-          doc: null,
-          status: out.status,
-          ms: out.ms,
-          endpointBroken: out.endpointBroken,
-          catalogMiss: Boolean(out.href) || out.catalogMiss,
-          aborted: out.aborted,
-        };
+        const out = await resolveRedirectMirror(`${base}?id=${encId}&level=${level}`, base, { timeoutMs: timeout, signal });
+        return redirectMirrorOutcome(out, (href) => buildDoc(href, 0));
       },
     },
     {
@@ -2663,19 +2675,11 @@ async function resolveGdNetease(
       run: async (timeout, signal) => {
         const base = getNeteaseQijieyaBase(env);
         const br = preferFastCd ? 999 : 2000;
-        const url = `${base}/?server=netease&type=url&id=${encId}&br=${br}`;
-        const out = await resolveRedirectMirror(url, base, { timeoutMs: timeout, signal });
-        if (out.href && isCleanUnencryptedAudio(null, out.href)) {
-          return { doc: buildDoc(out.href, 0), status: 200, ms: out.ms };
-        }
-        return {
-          doc: null,
-          status: out.status,
-          ms: out.ms,
-          endpointBroken: out.endpointBroken,
-          catalogMiss: Boolean(out.href) || out.catalogMiss,
-          aborted: out.aborted,
-        };
+        const out = await resolveRedirectMirror(`${base}/?server=netease&type=url&id=${encId}&br=${br}`, base, {
+          timeoutMs: timeout,
+          signal,
+        });
+        return redirectMirrorOutcome(out, (href) => buildDoc(href, 0));
       },
     },
     {
@@ -2703,17 +2707,23 @@ async function resolveGdNetease(
   });
 }
 
-async function getGdDoc(
+async function getCachedDirectDoc(
+  source,
   id,
   ctx,
+  resolver,
   { preferFastCd = false, hasFallback = false, prewarm = false, edgeCacheEnabled = true, env = null } = {},
 ) {
-  const key = `gd-stream:${preferFastCd ? "cd" : "hr"}:${encodeURIComponent(id)}`;
-  return cached(key, TTL_GD_URL_MS, () => resolveGdNetease(id, { preferFastCd, hasFallback, prewarm, ctx, env }), {
+  const key = `${source}-stream:${preferFastCd ? "cd" : "hr"}:${encodeURIComponent(id)}`;
+  return cached(key, TTL_GD_URL_MS, () => resolver(id, { preferFastCd, hasFallback, prewarm, ctx, env }), {
     ctx,
     edgeCacheEnabled,
     shouldCache: (v) => Boolean(v?.url),
   });
+}
+
+function getGdDoc(id, ctx, opts = {}) {
+  return getCachedDirectDoc("gd", id, ctx, resolveGdNetease, opts);
 }
 
 // ── Kuwo Direct Lossless CDN (Independent Catalog) ──────────────────────────
@@ -2979,16 +2989,24 @@ async function resolveKuwo(
 ) {
   const encId = encodeURIComponent(id);
   const totalBudgetMs = prewarm ? 3200 : hasFallback ? 4200 : 6200;
-  const parseBr = (rawBr) => {
-    const brMatch = /^\s*(\d+)/.exec(String(rawBr ?? ""));
-    const rawNum = brMatch ? Number(brMatch[1]) : 0;
-    const parsedBr = rawNum > 10000 ? Math.round(rawNum / 1000) : rawNum;
-    return parsedBr > 0 ? parsedBr : 950;
-  };
   const buildKwDoc = (href, rawBr) => ({
     url: href,
-    br: parseBr(rawBr),
+    br: parseBitrateKbps(rawBr) || 950,
     _losslessCandidate: true,
+  });
+  const jsonKuwoMirror = (name, baseUrl, timeoutMs) => ({
+    name,
+    timeoutMs,
+    run: async (timeout, signal) => {
+      const url = `${baseUrl}?id=${encId}&level=lossless&type=json`;
+      const res = await fetchJsonWithStatus(url, timeout, { "user-agent": BROWSER_UA }, { signal });
+      const payload = res.data?.data || res.data;
+      const href = res.ok ? normalizeAudioHref(payload?.url) : "";
+      if (isCleanUnencryptedAudio(payload, href) && !isExplicitLossyUrl(href)) {
+        return { doc: buildKwDoc(href, payload?.br), status: res.status, ms: res.ms };
+      }
+      return { doc: null, ms: res.ms, ...classifyJsonMirrorFailure(res) };
+    },
   });
 
   const mirrors = [
@@ -3001,7 +3019,7 @@ async function resolveKuwo(
         const url = `${base}/?source=kw&songmid=${encId}&quality=flac`;
         const res = await fetchJsonWithStatus(url, Math.min(timeout, 2200), { "user-agent": LX_MUSIC_UA }, { signal });
         if (res.ok && res.data?.code === 200) {
-          let href = normalizeAudioHref(res.data?.url);
+          const href = normalizeAudioHref(res.data?.url);
           if (isCleanUnencryptedAudio(res.data, href) && !isExplicitLossyUrl(href)) {
             if (/\/kwplay\.php(?:\?|$)/i.test(href)) {
               const unwrapRem = timeout - (Date.now() - t0);
@@ -3014,17 +3032,11 @@ async function resolveKuwo(
                 signal,
                 maxHops: 2,
               });
-              if (unwrapped.href && isCleanUnencryptedAudio(res.data, unwrapped.href) && !isExplicitLossyUrl(unwrapped.href)) {
-                return { doc: buildKwDoc(unwrapped.href, res.data?.br), status: 200, ms: Date.now() - t0 };
-              }
-              return {
-                doc: null,
-                status: unwrapped.status,
-                ms: Date.now() - t0,
-                endpointBroken: unwrapped.endpointBroken,
-                catalogMiss: Boolean(unwrapped.href) || unwrapped.catalogMiss,
-                aborted: unwrapped.aborted,
-              };
+              return redirectMirrorOutcome(unwrapped, (uHref) => buildKwDoc(uHref, res.data?.br), {
+                data: res.data,
+                requireNonLossy: true,
+                elapsedMs: Date.now() - t0,
+              });
             }
             return { doc: buildKwDoc(href, res.data?.br), status: res.status, ms: Date.now() - t0 };
           }
@@ -3032,34 +3044,8 @@ async function resolveKuwo(
         return { doc: null, ms: Date.now() - t0, ...classifyJsonMirrorFailure(res) };
       },
     },
-    {
-      name: "haitangw",
-      timeoutMs: hasFallback ? 2400 : 3400,
-      run: async (timeout, signal) => {
-        const url = `${getKuwoHaitangwBase(env)}?id=${encId}&level=lossless&type=json`;
-        const res = await fetchJsonWithStatus(url, timeout, { "user-agent": BROWSER_UA }, { signal });
-        const payload = res.data?.data || res.data;
-        const href = res.ok ? normalizeAudioHref(payload?.url) : "";
-        if (isCleanUnencryptedAudio(payload, href) && !isExplicitLossyUrl(href)) {
-          return { doc: buildKwDoc(href, payload?.br), status: res.status, ms: res.ms };
-        }
-        return { doc: null, ms: res.ms, ...classifyJsonMirrorFailure(res) };
-      },
-    },
-    {
-      name: "nxinxz",
-      timeoutMs: hasFallback ? 2400 : 3600,
-      run: async (timeout, signal) => {
-        const url = `${getKuwoNxinxzBase(env)}?id=${encId}&level=lossless&type=json`;
-        const res = await fetchJsonWithStatus(url, timeout, { "user-agent": BROWSER_UA }, { signal });
-        const payload = res.data?.data || res.data;
-        const href = res.ok ? normalizeAudioHref(payload?.url) : "";
-        if (isCleanUnencryptedAudio(payload, href) && !isExplicitLossyUrl(href)) {
-          return { doc: buildKwDoc(href, payload?.br), status: res.status, ms: res.ms };
-        }
-        return { doc: null, ms: res.ms, ...classifyJsonMirrorFailure(res) };
-      },
-    },
+    jsonKuwoMirror("haitangw", getKuwoHaitangwBase(env), hasFallback ? 2400 : 3400),
+    jsonKuwoMirror("nxinxz", getKuwoNxinxzBase(env), hasFallback ? 2400 : 3600),
   ];
 
   return runMirrorPool("kw", mirrors, {
@@ -3070,17 +3056,155 @@ async function resolveKuwo(
   });
 }
 
-async function getKwDoc(
+function getKwDoc(id, ctx, opts = {}) {
+  return getCachedDirectDoc("kw", id, ctx, resolveKuwo, opts);
+}
+
+// ── Kugou Direct Lossless CDN (Official Search + LX Mirror Pool) ────────────
+
+export function cleanKugouArtist(raw) {
+  return decodeHtmlEntities(raw)
+    .replace(/\s*、\s*/g, ", ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function buildKugouArtworkUrl(rawCover) {
+  const raw = String(rawCover || "").trim();
+  if (!raw) return undefined;
+  const sized = raw.replace(/\{size\}/gi, "400").replace(/^http:\/\//i, "https://");
+  if (!/^https:\/\//i.test(sized) || sized.includes("{") || sized.includes("}")) return undefined;
+  return isSafeUpstreamUrl(sized) ? sized : undefined;
+}
+
+async function searchKugou(q, ctx = null, { ignoreCircuit = false, env = null } = {}) {
+  if (!q || (!ignoreCircuit && isCircuitOpen("kg"))) return [];
+  const base = getKugouSearchUrl(env);
+  const sep = base.includes("?") ? "&" : "?";
+  // Kugou mobile search requires %20-encoded spaces (URLSearchParams '+' breaks matching).
+  const url = `${base}${sep}format=json&keyword=${encodeURIComponent(q)}&page=1&pagesize=6`;
+  const res = await fetchJsonWithStatus(url, 3200, { "user-agent": BROWSER_UA });
+  const apiOk = res.data?.status === 1 || (res.data?.status === undefined && !Number(res.data?.errcode));
+  const rows = res.ok && apiOk && Array.isArray(res.data?.data?.info) ? res.data.data.info : null;
+  const validResponse = Boolean(res.ok && apiOk && (rows || res.data?.status === 1));
+  recordSourceLatency("kg", res.ms, validResponse, res.status, ctx, "search");
+  if (!rows || rows.length === 0) return [];
+
+  const out = [];
+  for (const item of rows) {
+    if (!item || typeof item !== "object") continue;
+    const hash = String(item.hash || "").trim();
+    const sqhash = String(item.sqhash || "").trim();
+    const rawName = String(item.songname || item.songname_original || "").trim();
+    // Gate on sqhash: reliably indicates lossless FLAC availability and avoids MP3-only rows.
+    if (!hash || !sqhash || !rawName || !isSafeSegmentId(hash, 256)) continue;
+
+    const title = cleanKuwoTitle(rawName);
+    if (!title) continue;
+    const artist = cleanKugouArtist(item.singername || "Kugou");
+    const album = decodeHtmlEntities(item.album_name || "");
+    const duration = durationSeconds(item.duration, { isMs: false });
+    const artworkURL =
+      buildKugouArtworkUrl(item.trans_param?.union_cover) || buildKugouArtworkUrl(item.album_sizable_cover);
+
+    const sqSize = Number(item.sqfilesize) || 0;
+    const kbps = (sqSize > 0 && duration > 0 ? estimateKbps(sqSize, duration) : 0) || 950;
+
+    out.push({
+      id: encodeId({ s: "kg", i: hash, ...(duration ? { d: duration } : {}) }),
+      title,
+      artist: artist || "Kugou",
+      album,
+      ...(artworkURL ? { artworkURL } : {}),
+      ...(duration ? { duration } : {}),
+      format: "flac",
+      audioQuality: kbps >= HIRES_KBPS_THRESHOLD ? "HI_RES_LOSSLESS" : "LOSSLESS",
+      _source: "kg",
+      _tier: 2,
+      _kbps: kbps,
+    });
+  }
+  return out;
+}
+
+async function resolveKugou(
   id,
-  ctx,
-  { preferFastCd = false, hasFallback = false, prewarm = false, edgeCacheEnabled = true, env = null } = {},
+  { preferFastCd = false, hasFallback = false, prewarm = false, ctx = null, env = null } = {},
 ) {
-  const key = `kw-stream:${preferFastCd ? "cd" : "hr"}:${encodeURIComponent(id)}`;
-  return cached(key, TTL_GD_URL_MS, () => resolveKuwo(id, { preferFastCd, hasFallback, prewarm, ctx, env }), {
+  const encId = encodeURIComponent(id);
+  const totalBudgetMs = prewarm ? 2800 : hasFallback ? 3600 : 5200;
+  const extractCleanFlac = (res) => {
+    if (!res.ok || res.data?.code !== 200) return null;
+    const href = normalizeAudioHref(res.data?.url);
+    const fmt = String(res.data?.format || "").trim().toLowerCase();
+    if (
+      !href ||
+      !isCleanUnencryptedAudio(res.data, href) ||
+      isExplicitLossyUrl(href) ||
+      HQ_LOSSY_FORMAT_RE.test(fmt)
+    ) {
+      return null;
+    }
+    return {
+      url: href,
+      br: parseBitrateKbps(res.data?.br) || 950,
+      _losslessCandidate: true,
+    };
+  };
+
+  const mirrors = [
+    {
+      name: "kxwa",
+      timeoutMs: hasFallback ? 2600 : 3600,
+      run: async (timeout, signal) => {
+        const t0 = Date.now();
+        const base = getKugouKxwaBase(env);
+        const requestedQuality = preferFastCd ? "flac" : "hires";
+        const firstUrl = `${base}/?source=kg&songmid=${encId}&quality=${requestedQuality}`;
+        const res = await fetchJsonWithStatus(
+          firstUrl,
+          Math.min(timeout, 2400),
+          { "user-agent": LX_MUSIC_UA },
+          { signal },
+        );
+        const doc = extractCleanFlac(res);
+        if (doc) {
+          return { doc, status: res.status, ms: Date.now() - t0 };
+        }
+        const fail = classifyJsonMirrorFailure(res);
+        // kxwa silently downgrades Kugou quality=hires to 128k MP3 when only 16-bit FLAC exists; retry quality=flac on catalog misses only.
+        if (requestedQuality === "hires" && fail.catalogMiss) {
+          const rem = timeout - (Date.now() - t0);
+          if (rem >= 350) {
+            const flacUrl = `${base}/?source=kg&songmid=${encId}&quality=flac`;
+            const resFlac = await fetchJsonWithStatus(
+              flacUrl,
+              Math.min(rem, 2200),
+              { "user-agent": LX_MUSIC_UA },
+              { signal },
+            );
+            const flacDoc = extractCleanFlac(resFlac);
+            if (flacDoc) {
+              return { doc: flacDoc, status: resFlac.status, ms: Date.now() - t0 };
+            }
+            return { doc: null, ms: Date.now() - t0, ...classifyJsonMirrorFailure(resFlac) };
+          }
+        }
+        return { doc: null, ms: Date.now() - t0, ...fail };
+      },
+    },
+  ];
+
+  return runMirrorPool("kg", mirrors, {
+    totalBudgetMs,
+    maxMirrors: prewarm ? 1 : 0,
+    allowLastResort: !prewarm,
     ctx,
-    edgeCacheEnabled,
-    shouldCache: (v) => Boolean(v?.url),
   });
+}
+
+function getKgDoc(id, ctx, opts = {}) {
+  return getCachedDirectDoc("kg", id, ctx, resolveKugou, opts);
 }
 
 // ── PencariMusic (Fast-Fail + Edge-Cached Hybrid Aligned Self-Healing Proxy) ──
@@ -4074,8 +4198,8 @@ async function searchArchive(q, targetTitle = "", ctx = null, { ignoreCircuit = 
 }
 
 async function searchMonochrome(q, ctx = null, { ignoreCircuit = false, env = null } = {}) {
-  if (!q || (!ignoreCircuit && isCircuitOpen("mono"))) return [];
   const monoBase = getMonoBase(env);
+  if (!q || !monoBase || (!ignoreCircuit && isCircuitOpen("mono"))) return [];
   const url = new URL(`${monoBase}/search/tracks`);
   url.searchParams.set("q", q);
   url.searchParams.set("limit", "6");
@@ -4407,7 +4531,7 @@ export function rankAndFilterTracks(
   for (const item of scored) {
     if (!item.normTitle || item.isLossyFallback || item.isNonFlac) continue;
     const src = item.track._source;
-    if (src !== "gd" && src !== "kw") continue;
+    if (src !== "gd" && src !== "kw" && src !== "kg") continue;
     const songKey = `${item.normTitle}|${item.primArtist}`;
     const durs = directCdnBySong.get(songKey) ?? [];
     durs.push(item.track.duration || 0);
@@ -4596,7 +4720,9 @@ function recordProbeTelemetry(source, probed, ctx) {
 // Never pass untrusted client `parsed.d` into shared probe caches!
 // Store pure upstream container verdicts (`ok` for FLAC/ALAC, `mp4_lossy` + `totalBytes` for MP4).
 async function probeMonochromeTrack(rawId, ctx, edgeCacheEnabled = true, env = null, timeoutMs = 3500) {
-  const streamUrl = `${getMonoBase(env)}/track/${encodeURIComponent(rawId)}`;
+  const monoBase = getMonoBase(env);
+  if (!monoBase) return { status: "not_found", ms: 0 };
+  const streamUrl = `${monoBase}/track/${encodeURIComponent(rawId)}`;
   return cached(
     `probe:mono:v1:${encodeURIComponent(rawId)}`,
     TTL_MEDIA_PROBE_MS,
@@ -4614,14 +4740,18 @@ async function probeMonochromeTrack(rawId, ctx, edgeCacheEnabled = true, env = n
   );
 }
 
-async function probeGdTrack(rawId, mediaHref, { preferFastCd, timeoutMs, ctx, edgeCacheEnabled = true }) {
+const DIRECT_PROBE_VERSION = { gd: "v2", kw: "v2", kg: "v1" };
+
+async function probeDirectTrack(source, rawId, mediaHref, { preferFastCd, timeoutMs, ctx, edgeCacheEnabled = true }) {
+  const version = DIRECT_PROBE_VERSION[source] || "v1";
   const fp = encodeURIComponent(probeUrlFingerprint(mediaHref));
+  const mode = preferFastCd ? "cd" : "hr";
   const probed = await cached(
-    `probe:gd:v2:${preferFastCd ? "cd" : "hr"}:${encodeURIComponent(rawId)}:${fp}`,
+    `probe:${source}:${version}:${mode}:${encodeURIComponent(rawId)}:${fp}`,
     TTL_GD_URL_MS,
     async () => {
       const res = await probeMedia(mediaHref, { timeoutMs, rangeBytes: 1023 });
-      recordProbeTelemetry("gd", res, ctx);
+      recordProbeTelemetry(source, res, ctx);
       return res;
     },
     {
@@ -4632,36 +4762,51 @@ async function probeGdTrack(rawId, mediaHref, { preferFastCd, timeoutMs, ctx, ed
     },
   );
   if (probed?.status === "not_found") {
-    const streamKey = `gd-stream:${preferFastCd ? "cd" : "hr"}:${encodeURIComponent(rawId)}`;
+    const streamKey = `${source}-stream:${mode}:${encodeURIComponent(rawId)}`;
     deleteL1(streamKey);
     if (edgeCacheEnabled) deleteEdgeCache(streamKey, ctx);
   }
   return probed;
 }
 
-async function probeKwTrack(rawId, mediaHref, { preferFastCd, timeoutMs, ctx, edgeCacheEnabled = true }) {
-  const fp = encodeURIComponent(probeUrlFingerprint(mediaHref));
-  const probed = await cached(
-    `probe:kw:v2:${preferFastCd ? "cd" : "hr"}:${encodeURIComponent(rawId)}:${fp}`,
-    TTL_GD_URL_MS,
-    async () => {
-      const res = await probeMedia(mediaHref, { timeoutMs, rangeBytes: 1023 });
-      recordProbeTelemetry("kw", res, ctx);
-      return res;
-    },
-    {
-      ctx,
-      edgeCacheEnabled,
-      shouldCache: (r) =>
-        r?.status === "ok" || r?.status === "lossy" || r?.status === "mp4_lossy" || r?.status === "hq_lossy",
-    },
-  );
-  if (probed?.status === "not_found") {
-    const streamKey = `kw-stream:${preferFastCd ? "cd" : "hr"}:${encodeURIComponent(rawId)}`;
-    deleteL1(streamKey);
-    if (edgeCacheEnabled) deleteEdgeCache(streamKey, ctx);
+function buildProbedFlacResult(
+  probed,
+  mediaHref,
+  { checkDur, strictOnly, fallbackBitrate = 0, allowUnverifiedFlac = false, unverifiedHiRes = false } = {},
+) {
+  if (probed?.status === "ok") {
+    if (isProbedDurationMismatch(checkDur, probed.info)) return null;
+    const isStrictFlac = probed.info.codec === "flac" && probed.info.container === "flac";
+    if (strictOnly && !isStrictFlac) return null;
+    return {
+      rank: isStrictFlac ? 1 : 2,
+      response: streamResponse(mediaHref, {
+        ...probed.info,
+        bitrate: probed.info.bitrate || fallbackBitrate || undefined,
+      }),
+    };
   }
-  return probed;
+  if (
+    probed?.status === "lossy" ||
+    probed?.status === "mp4_lossy" ||
+    probed?.status === "hq_lossy" ||
+    probed?.status === "not_found" ||
+    strictOnly ||
+    !allowUnverifiedFlac
+  ) {
+    return null;
+  }
+  return {
+    rank: 3,
+    response: streamResponse(mediaHref, {
+      codec: "flac",
+      container: "flac",
+      mimeType: "audio/flac",
+      ...(fallbackBitrate ? { bitrate: fallbackBitrate } : {}),
+      isLossless: true,
+      ...(unverifiedHiRes ? { isHiRes: true } : {}),
+    }),
+  };
 }
 
 function isProbedDurationMismatch(expectedSec, info) {
@@ -4720,92 +4865,42 @@ async function resolveSingleStream(
       return null;
     }
 
-    const probed = await probeGdTrack(parsed.i, doc.url, {
+    const probed = await probeDirectTrack("gd", parsed.i, doc.url, {
       preferFastCd,
       timeoutMs: hasFallback ? 2000 : 2800,
       ctx,
       edgeCacheEnabled,
     });
-
-    if (probed?.status === "ok") {
-      if (isProbedDurationMismatch(checkDur, probed.info)) return null;
-      const isStrictFlac = probed.info.codec === "flac" && probed.info.container === "flac";
-      if (strictOnly && !isStrictFlac) return null;
-      return {
-        rank: isStrictFlac ? 1 : 2,
-        response: streamResponse(doc.url, {
-          ...probed.info,
-          bitrate: probed.info.bitrate || br || undefined,
-        }),
-      };
-    }
-    if (
-      probed?.status === "lossy" ||
-      probed?.status === "mp4_lossy" ||
-      probed?.status === "hq_lossy" ||
-      probed?.status === "not_found"
-    ) {
-      return null;
-    }
-    // In strict mode, never hand out an unverified stream when the probe errored/timed out.
-    if (strictOnly || !isFlacUrl) return null;
-    return {
-      rank: 3,
-      response: streamResponse(doc.url, {
-        codec: "flac",
-        container: "flac",
-        mimeType: "audio/flac",
-        bitrate: br || undefined,
-        isLossless: true,
-        isHiRes: br >= HIRES_KBPS_THRESHOLD,
-      }),
-    };
+    return buildProbedFlacResult(probed, doc.url, {
+      checkDur,
+      strictOnly,
+      fallbackBitrate: br,
+      allowUnverifiedFlac: isFlacUrl,
+      unverifiedHiRes: br >= HIRES_KBPS_THRESHOLD,
+    });
   }
 
-  if (parsed.s === "kw") {
-    if (!ignoreCircuit && isCircuitOpen("kw")) return null;
-    const doc = await getKwDoc(parsed.i, ctx, { preferFastCd, hasFallback, edgeCacheEnabled, env });
+  if (parsed.s === "kw" || parsed.s === "kg") {
+    const src = parsed.s;
+    if (!ignoreCircuit && isCircuitOpen(src)) return null;
+    const doc =
+      src === "kw"
+        ? await getKwDoc(parsed.i, ctx, { preferFastCd, hasFallback, edgeCacheEnabled, env })
+        : await getKgDoc(parsed.i, ctx, { preferFastCd, hasFallback, edgeCacheEnabled, env });
     if (!doc?.url || !isSafeUpstreamUrl(doc.url)) return null;
 
-    const probed = await probeKwTrack(parsed.i, doc.url, {
+    const probed = await probeDirectTrack(src, parsed.i, doc.url, {
       preferFastCd,
       timeoutMs: hasFallback ? 2200 : 3200,
       ctx,
       edgeCacheEnabled,
     });
-
-    if (probed?.status === "ok") {
-      if (isProbedDurationMismatch(checkDur, probed.info)) return null;
-      const isStrictFlac = probed.info.codec === "flac" && probed.info.container === "flac";
-      if (strictOnly && !isStrictFlac) return null;
-      return {
-        rank: isStrictFlac ? 1 : 2,
-        response: streamResponse(doc.url, {
-          ...probed.info,
-          bitrate: probed.info.bitrate || doc.br || undefined,
-        }),
-      };
-    }
-    if (
-      probed?.status === "lossy" ||
-      probed?.status === "mp4_lossy" ||
-      probed?.status === "hq_lossy" ||
-      probed?.status === "not_found" ||
-      strictOnly ||
-      !/\.flac(\?|$)/i.test(doc.url)
-    ) {
-      return null;
-    }
-    return {
-      rank: 3,
-      response: streamResponse(doc.url, {
-        codec: "flac",
-        container: "flac",
-        mimeType: "audio/flac",
-        bitrate: doc.br || undefined,
-        isLossless: true,
-      }),
-    };
+    return buildProbedFlacResult(probed, doc.url, {
+      checkDur,
+      strictOnly,
+      fallbackBitrate: doc.br || 0,
+      allowUnverifiedFlac: /\.flac(\?|$)/i.test(doc.url),
+    });
   }
 
   if (parsed.s === "pm") {
@@ -4932,8 +5027,9 @@ async function resolveSingleStream(
   }
 
   if (parsed.s === "mono") {
-    if (!ignoreCircuit && isCircuitOpen("mono")) return null;
-    const streamUrl = `${getMonoBase(env)}/track/${encodeURIComponent(parsed.i)}`;
+    const monoBase = getMonoBase(env);
+    if (!monoBase || (!ignoreCircuit && isCircuitOpen("mono"))) return null;
+    const streamUrl = `${monoBase}/track/${encodeURIComponent(parsed.i)}`;
     const probed = await probeMonochromeTrack(
       parsed.i,
       ctx,
@@ -4996,42 +5092,38 @@ async function resolveSingleStream(
     },
   );
 
-  if (probed?.status === "ok") {
-    if (isProbedDurationMismatch(checkDur, probed.info)) return null;
-    const isStrictFlac = probed.info.codec === "flac" && probed.info.container === "flac";
-    if (strictOnly && !isStrictFlac) return null;
-    return {
-      rank: isStrictFlac ? 1 : 2,
-      response: streamResponse(streamUrl, probed.info),
-    };
-  }
-  if (
-    probed?.status === "lossy" ||
-    probed?.status === "mp4_lossy" ||
-    probed?.status === "hq_lossy" ||
-    probed?.status === "not_found" ||
-    strictOnly
-  ) {
-    return null;
-  }
-  return {
-    rank: 3,
-    response: streamResponse(streamUrl, {
-      codec: "flac",
-      container: "flac",
-      mimeType: "audio/flac",
-      isLossless: true,
-    }),
-  };
+  return buildProbedFlacResult(probed, streamUrl, {
+    checkDur,
+    strictOnly,
+    allowUnverifiedFlac: true,
+  });
 }
 
-// Prewarm up to maxTracks (default 2) distinct fast direct-CDN sources (`gd` + `kw`) from the top 3 matches
+// Prewarm up to maxTracks (default 2) distinct fast direct-CDN sources (`gd` + `kw`, or rank-#0 `kg`) from top 3
 // with a capped mirror budget so we stay safely under CF Workers' 50-subrequest limit. Never prewarm `mono`.
 function prewarmTopTracks(tracks, ctx, preferFastCd, env, edgeCacheEnabled = true, { maxTracks = 2 } = {}) {
   if (!ctx || typeof ctx.waitUntil !== "function" || !tracks.length || maxTracks <= 0) return;
   const seenSources = new Set();
   let warmed = 0;
   const limit = Math.min(tracks.length, 3);
+  const prewarmDirect = (src, id, docPromise, requireFlacCheck = false) => {
+    seenSources.add(src);
+    warmed += 1;
+    ctx.waitUntil(
+      docPromise
+        .then((doc) => {
+          if (!doc?.url || !isSafeUpstreamUrl(doc.url)) return null;
+          if (
+            requireFlacCheck &&
+            (isExplicitLossyUrl(doc.url) || (!/\.flac(\?|$)/i.test(doc.url) && !(Number(doc.br) >= MIN_LOSSLESS_FLAC_KBPS)))
+          ) {
+            return null;
+          }
+          return probeDirectTrack(src, id, doc.url, { preferFastCd, timeoutMs: 2200, ctx, edgeCacheEnabled });
+        })
+        .catch(() => {}),
+    );
+  };
 
   for (let idx = 0; idx < limit && warmed < maxTracks; idx += 1) {
     const candidate = tracks[idx];
@@ -5041,52 +5133,27 @@ function prewarmTopTracks(tracks, ctx, preferFastCd, env, edgeCacheEnabled = tru
     const src = parsed.s || "ia";
     if (seenSources.has(src) || isCircuitOpen(src)) continue;
 
+    const opts = { preferFastCd, hasFallback: true, prewarm: true, edgeCacheEnabled, env };
     if (src === "gd") {
-      seenSources.add("gd");
-      warmed += 1;
-      ctx.waitUntil(
-        getGdDoc(parsed.i, ctx, { preferFastCd, hasFallback: true, prewarm: true, edgeCacheEnabled, env })
-          .then((doc) => {
-            if (
-              doc?.url &&
-              isSafeUpstreamUrl(doc.url) &&
-              !isExplicitLossyUrl(doc.url) &&
-              (/\.flac(\?|$)/i.test(doc.url) || Number(doc.br) >= MIN_LOSSLESS_FLAC_KBPS)
-            ) {
-              return probeGdTrack(parsed.i, doc.url, {
-                preferFastCd,
-                timeoutMs: 2200,
-                ctx,
-                edgeCacheEnabled,
-              });
-            }
-            return null;
-          })
-          .catch(() => {}),
-      );
+      prewarmDirect("gd", parsed.i, getGdDoc(parsed.i, ctx, opts), true);
     } else if (src === "kw") {
-      seenSources.add("kw");
-      warmed += 1;
-      ctx.waitUntil(
-        getKwDoc(parsed.i, ctx, { preferFastCd, hasFallback: true, prewarm: true, edgeCacheEnabled, env })
-          .then((doc) => {
-            if (doc?.url && isSafeUpstreamUrl(doc.url)) {
-              return probeKwTrack(parsed.i, doc.url, {
-                preferFastCd,
-                timeoutMs: 2200,
-                ctx,
-                edgeCacheEnabled,
-              });
-            }
-            return null;
-          })
-          .catch(() => {}),
-      );
+      prewarmDirect("kw", parsed.i, getKwDoc(parsed.i, ctx, opts));
+    } else if (idx === 0 && src === "kg") {
+      prewarmDirect("kg", parsed.i, getKgDoc(parsed.i, ctx, opts));
     } else if (idx === 0 && src === "pm" && getPencariBase(env)) {
       seenSources.add("pm");
       warmed += 1;
       ctx.waitUntil(getPencariDoc(parsed.i, ctx, { env, edgeCacheEnabled }).catch(() => {}));
     }
+  }
+}
+
+function writeSearchBackfillCache(searchCacheKey, emptyCacheKey, tracks, edgeCacheEnabled, ctx) {
+  deleteL1(emptyCacheKey);
+  const envObj = { v: tracks, at: Date.now(), backfill: true };
+  setL1(searchCacheKey, envObj, TTL_SEARCH_STALE_MS);
+  if (edgeCacheEnabled) {
+    putEdgeCache(searchCacheKey, envObj, TTL_SEARCH_STALE_MS, ctx);
   }
 }
 
@@ -5099,6 +5166,7 @@ async function runLiveBenchmark(ctx, env, edgeCacheEnabled = true) {
       await Promise.all([
         safeList(() => searchGdNetease(query, ctx, { ignoreCircuit: true, env })),
         safeList(() => searchKuwo(query, ctx, { ignoreCircuit: true, env })),
+        safeList(() => searchKugou(query, ctx, { ignoreCircuit: true, env })),
         safeList(() => searchMonochrome(query, ctx, { ignoreCircuit: true, env })),
         safeList(() => searchPencari(query, { preferFastCd: true, ignoreCircuit: true, env }, ctx)),
         safeList(() => searchArchive("beethoven", "", ctx, { ignoreCircuit: true, env })),
@@ -5207,12 +5275,15 @@ export default {
       const titleKey = encodeURIComponent(title.toLowerCase());
       const artistKey = encodeURIComponent(artist.toLowerCase());
       const modeTag = `${preferFastCd ? "cd" : "hr"}-${strictOnly ? "st" : "hq"}`;
-      const searchCacheKey = `search:v12:${modeTag}:${key}:${titleKey}:${artistKey}`;
-      const emptyCacheKey = `search-empty:v12:${modeTag}:${key}:${titleKey}:${artistKey}`;
+      const searchCacheKey = `search:v13:${modeTag}:${key}:${titleKey}:${artistKey}`;
+      const emptyCacheKey = `search-empty:v13:${modeTag}:${key}:${titleKey}:${artistKey}`;
 
       if (getL1(emptyCacheKey) === true) {
         return json({ tracks: [] });
       }
+
+      const monoEnabled = Boolean(getMonoBase(env));
+      const pmEnabled = Boolean(getPencariBase(env));
 
       let skipSearchCache = false;
       let didFastCutoff = false;
@@ -5234,18 +5305,28 @@ export default {
             () => safeList(() => searchKuwo(cjkQuery, ctx, { env })),
             { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
           );
-          const monoPromise = cached(
-            `mono:${key}`,
+          const kgPromise = cached(
+            `kg:v1:${cjkKey}`,
             TTL_SEARCH_FRESH_MS,
-            () => safeList(() => searchMonochrome(effectiveQuery, ctx, { env })),
+            () => safeList(() => searchKugou(cjkQuery, ctx, { env })),
             { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
           );
-          const pmPromise = cached(
-            `pm:${modeTag}:${cjkKey}`,
-            TTL_SEARCH_FRESH_MS,
-            () => safeList(() => searchPencari(cjkQuery, { preferFastCd, strictOnly, env }, ctx)),
-            { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
-          );
+          const monoPromise = monoEnabled
+            ? cached(
+                `mono:${key}`,
+                TTL_SEARCH_FRESH_MS,
+                () => safeList(() => searchMonochrome(effectiveQuery, ctx, { env })),
+                { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
+              )
+            : Promise.resolve([]);
+          const pmPromise = pmEnabled
+            ? cached(
+                `pm:${modeTag}:${cjkKey}`,
+                TTL_SEARCH_FRESH_MS,
+                () => safeList(() => searchPencari(cjkQuery, { preferFastCd, strictOnly, env }, ctx)),
+                { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
+              )
+            : Promise.resolve([]);
           const archivePromise = cached(
             `archive:${key}:${titleKey}`,
             TTL_SEARCH_FRESH_MS,
@@ -5253,8 +5334,8 @@ export default {
             { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
           );
 
-          const rankAll = (gdRows, kwRows, monoRows, pmRows, archiveRows) => {
-            const allRows = [...gdRows, ...kwRows, ...monoRows, ...pmRows, ...archiveRows];
+          const rankAll = (gdRows, kwRows, kgRows, monoRows, pmRows, archiveRows) => {
+            const allRows = [...gdRows, ...kwRows, ...kgRows, ...monoRows, ...pmRows, ...archiveRows];
             if (!bilingual) {
               return rankAndFilterTracks(allRows, { q: effectiveQuery, title, artist, preferFastCd });
             }
@@ -5296,11 +5377,11 @@ export default {
               let seedDuration = Number(latinMatchedSeed?.duration) || 0;
               let nativeAlias = "";
               if (!seedDuration) {
-                const hasDirectLatinArtist = [...gdRows, ...kwRows].some(
+                const hasDirectLatinArtist = [...gdRows, ...kwRows, ...kgRows].some(
                   (t) => isCleanTargetTitle(t) && artistMatchesTargetSet(t.artist, targetArtistSet),
                 );
                 if (!hasDirectLatinArtist) {
-                  const nativeDirects = [...gdRows, ...kwRows].filter((t) => {
+                  const nativeDirects = [...gdRows, ...kwRows, ...kgRows].filter((t) => {
                     const a = String(t?.artist || "").trim();
                     return isCleanCjkTitle(t) && CJK_CHAR_RE.test(a) && !LATIN_CHAR_RE.test(a) && Number(t?.duration) > 0;
                   });
@@ -5318,8 +5399,8 @@ export default {
                 ...(seedDuration > 0 ? { seedDuration } : {}),
               };
             }
-            // Bridge BEFORE ranking so native-CJK-artist rows (gd/kw) unify with Latin-artist rows (mono/pm)
-            // into shared songKeys and fast direct CDNs outrank Monochrome.
+            // Bridge BEFORE ranking so native-CJK-artist rows (gd/kw/kg) unify with Latin-artist rows (mono/pm)
+            // into shared songKeys and fast direct CDNs outrank optional fallback sources.
             const bridgedRows = applyBilingualTitleBridge(allRows, effectiveBilingual, artist);
             return rankAndFilterTracks(bridgedRows, {
               q: effectiveQuery,
@@ -5329,55 +5410,70 @@ export default {
             });
           };
 
-          const pmEnabled = Boolean(getPencariBase(env));
           const hadOpenCircuit =
             isCircuitOpen("gd") ||
             isCircuitOpen("kw") ||
-            isCircuitOpen("mono") ||
+            isCircuitOpen("kg") ||
+            (monoEnabled && isCircuitOpen("mono")) ||
             (pmEnabled && isCircuitOpen("pm"));
 
           // Wait for fast primary gd first; once gd has hits, cap slower/degraded sources so a hung
-          // mono/pm upstream never adds 2.6s to every cold search (slower sources backfill via waitUntil).
+          // upstream never adds 2.6s to every cold search (slower sources backfill via waitUntil).
           let gd = await gdPromise;
           let mono = [];
           let kw = [];
+          let kg = [];
           let pm = [];
           let archive = [];
           let fastCutoffUsed = false;
 
           if (gd.length > 0) {
             fastCutoffUsed = true;
-            const monoGraceMs = !isCircuitOpen("mono") ? 1100 : SLOW_SOURCE_GRACE_MS;
+            const monoGraceMs = monoEnabled && !isCircuitOpen("mono") ? 1100 : SLOW_SOURCE_GRACE_MS;
             const kwGraceMs = !isCircuitOpen("kw") ? 1600 : SLOW_SOURCE_GRACE_MS;
+            const kgGraceMs = !isCircuitOpen("kg") ? 1400 : SLOW_SOURCE_GRACE_MS;
             const pmGraceMs = pmEnabled && !isCircuitOpen("pm") ? 1800 : SLOW_SOURCE_GRACE_MS;
             const iaGraceMs = gd.some((t) => t.duration > 0) ? SLOW_SOURCE_GRACE_MS : 1200;
-            [mono, kw, pm, archive] = await Promise.all([
-              raceWithTimeout(monoPromise, monoGraceMs, []),
+            [mono, kw, kg, pm, archive] = await Promise.all([
+              monoEnabled ? raceWithTimeout(monoPromise, monoGraceMs, []) : Promise.resolve([]),
               raceWithTimeout(kwPromise, kwGraceMs, []),
-              raceWithTimeout(pmPromise, pmGraceMs, []),
+              raceWithTimeout(kgPromise, kgGraceMs, []),
+              pmEnabled ? raceWithTimeout(pmPromise, pmGraceMs, []) : Promise.resolve([]),
               raceWithTimeout(archivePromise, iaGraceMs, []),
             ]);
           } else {
-            [mono, kw, pm, archive] = await Promise.all([monoPromise, kwPromise, pmPromise, archivePromise]);
+            [mono, kw, kg, pm, archive] = await Promise.all([
+              monoPromise,
+              kwPromise,
+              kgPromise,
+              pmPromise,
+              archivePromise,
+            ]);
           }
 
-          let initialRanked = rankAll(gd, kw, mono, pm, archive);
+          let initialRanked = rankAll(gd, kw, kg, mono, pm, archive);
           if (fastCutoffUsed && initialRanked.length === 0) {
             fastCutoffUsed = false;
-            [mono, kw, pm, archive] = await Promise.all([monoPromise, kwPromise, pmPromise, archivePromise]);
-            initialRanked = rankAll(gd, kw, mono, pm, archive);
+            [mono, kw, kg, pm, archive] = await Promise.all([
+              monoPromise,
+              kwPromise,
+              kgPromise,
+              pmPromise,
+              archivePromise,
+            ]);
+            initialRanked = rankAll(gd, kw, kg, mono, pm, archive);
           }
 
           // Cross-script fallback for clients that only send Latin `q` (no `title`/`artist` params):
-          // trigger when direct FLAC CDNs (gd/kw) lack a full-length high-relevance match, or when
+          // trigger when direct FLAC CDNs (gd/kw/kg) lack a full-length high-relevance match, or when
           // the best direct hit is only a bracketed subtitle/cover (rel < 85).
           const normEffQuery = normalizeText(effectiveQuery);
           const normEffCompact = normEffQuery.replace(/\s+/g, "");
           const effQueryTokens = tokenize(effectiveQuery);
           const effQueryTokenSet = new Set(effQueryTokens);
           const qTokenCount = effQueryTokens.length;
-          const computeDirectSummary = (gdList, kwList) => {
-            const rows = [...gdList, ...kwList];
+          const computeDirectSummary = (gdList, kwList, kgList) => {
+            const rows = [...gdList, ...kwList, ...kgList];
             let topRel = 0;
             let hasFull = false;
             let bestRow = null;
@@ -5428,7 +5524,7 @@ export default {
             };
           };
           let { directRows, topDirectRel, topDirectHasFullLength, isDirectSubtitleOrCoverCandidate } =
-            computeDirectSummary(gd, kw);
+            computeDirectSummary(gd, kw, kg);
           let topInitialRel = initialRanked.length
             ? relevanceScore(initialRanked[0], title, artist, effectiveQuery)
             : 0;
@@ -5441,16 +5537,23 @@ export default {
           if (wantsCrossScriptBridge) {
             didBridge = true;
             let settledKw = kw;
+            let settledKg = kg;
             let settledMono = mono;
             let settledPm = pm;
             let bridgeTransportFailed = false;
             let jpBridge = extractCatalogCjkBridge(
-              [...settledKw.slice(0, 5), ...settledMono.slice(0, 5), ...settledPm.slice(0, 3)],
+              [
+                ...settledKw.slice(0, 5),
+                ...settledKg.slice(0, 5),
+                ...settledMono.slice(0, 5),
+                ...settledPm.slice(0, 3),
+              ],
               effectiveQuery,
             );
             if (!jpBridge) {
               const needKwWait = settledKw.length === 0;
-              const needMonoWait = settledMono.length === 0;
+              const needKgWait = settledKg.length === 0;
+              const needMonoWait = monoEnabled && settledMono.length === 0;
               const needPmWait = pmEnabled && settledPm.length === 0;
               const kwWaitPromise = needKwWait
                 ? topDirectRel < 70 && isCircuitOpen("kw")
@@ -5463,41 +5566,57 @@ export default {
                     ? raceWithTimeout(kwPromise, 3200, [])
                     : []
                 : settledKw;
-              const monoWaitPromise = needMonoWait && fastCutoffUsed ? raceWithTimeout(monoPromise, 1600, []) : settledMono;
+              const kgWaitPromise =
+                needKgWait && fastCutoffUsed ? raceWithTimeout(kgPromise, 2200, []) : settledKg;
+              const monoWaitPromise =
+                needMonoWait && fastCutoffUsed ? raceWithTimeout(monoPromise, 1600, []) : settledMono;
               const pmWaitPromise = needPmWait && fastCutoffUsed ? raceWithTimeout(pmPromise, 1600, []) : settledPm;
-              const [fullKw, fullMono, fullPm, metaRes] = await Promise.all([
+              const [fullKw, fullKg, fullMono, fullPm, metaRes] = await Promise.all([
                 kwWaitPromise,
+                kgWaitPromise,
                 monoWaitPromise,
                 pmWaitPromise,
                 lookupCrossScriptBridge(effectiveQuery, { ctx, env, edgeCacheEnabled }),
               ]);
               if (Array.isArray(fullKw) && fullKw.length) settledKw = fullKw;
+              if (Array.isArray(fullKg) && fullKg.length) settledKg = fullKg;
               if (Array.isArray(fullMono) && fullMono.length) settledMono = fullMono;
               if (Array.isArray(fullPm) && fullPm.length) settledPm = fullPm;
               bridgeTransportFailed = Boolean(metaRes?.failed);
               jpBridge =
                 extractCatalogCjkBridge(
-                  [...settledKw.slice(0, 5), ...settledMono.slice(0, 5), ...settledPm.slice(0, 3)],
+                  [
+                    ...settledKw.slice(0, 5),
+                    ...settledKg.slice(0, 5),
+                    ...settledMono.slice(0, 5),
+                    ...settledPm.slice(0, 3),
+                  ],
                   effectiveQuery,
                 ) ||
                 metaRes?.bridge ||
                 null;
             }
 
-            // Retain newly settled Wave 1 sources even if no CJK bridge applies (e.g. Kuwo-only Latin tracks).
-            if (settledKw.length > kw.length || settledMono.length > mono.length || settledPm.length > pm.length) {
+            // Retain newly settled Wave 1 sources even if no CJK bridge applies (e.g. Kuwo/Kugou-only Latin tracks).
+            if (
+              settledKw.length > kw.length ||
+              settledKg.length > kg.length ||
+              settledMono.length > mono.length ||
+              settledPm.length > pm.length
+            ) {
               if (settledKw.length > kw.length) kw = settledKw;
+              if (settledKg.length > kg.length) kg = settledKg;
               if (settledMono.length > mono.length) mono = settledMono;
               if (settledPm.length > pm.length) pm = settledPm;
-              initialRanked = rankAll(gd, kw, mono, pm, archive);
+              initialRanked = rankAll(gd, kw, kg, mono, pm, archive);
               topInitialRel = initialRanked.length
                 ? relevanceScore(initialRanked[0], title, artist, effectiveQuery)
                 : 0;
               ({ directRows, topDirectRel, topDirectHasFullLength, isDirectSubtitleOrCoverCandidate } =
-                computeDirectSummary(gd, kw));
+                computeDirectSummary(gd, kw, kg));
             }
 
-            // When direct CDNs (gd/kw) already found a full-length rel >= 70 hit, only bridge if
+            // When direct CDNs (gd/kw/kg) already found a full-length rel >= 70 hit, only bridge if
             // the resolved artist is absent from those hits (prevents overriding Western songs with subtitles).
             if (jpBridge && topDirectRel >= 70 && topDirectHasFullLength) {
               const bridgeArtistSet = { variants: new Set(), compact: new Set() };
@@ -5532,6 +5651,12 @@ export default {
                 () => safeList(() => searchKuwo(bridgeQuery, ctx, { env })),
                 { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
               );
+              const bKgPromise = cached(
+                `kg:v1:${bridgeKey}`,
+                TTL_SEARCH_FRESH_MS,
+                () => safeList(() => searchKugou(bridgeQuery, ctx, { env })),
+                { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
+              );
               const bPmPromise = pmEnabled
                 ? cached(
                     `pm:${modeTag}:${bridgeKey}`,
@@ -5542,17 +5667,21 @@ export default {
                 : Promise.resolve([]);
 
               const settledKwHasCjk = settledKw.some((t) => normalizeCjkCore(t.title) === jpBridge.cjkCore);
+              const settledKgHasCjk = settledKg.some((t) => normalizeCjkCore(t.title) === jpBridge.cjkCore);
               const settledMonoHasCjk = settledMono.some((t) => normalizeCjkCore(t.title) === jpBridge.cjkCore);
               const settledPmHasCjk = settledPm.some((t) => normalizeCjkCore(t.title) === jpBridge.cjkCore);
               const settledKwCjk = settledKwHasCjk ? settledKw : [];
+              const settledKgCjk = settledKgHasCjk ? settledKg : [];
               const settledMonoCjk = settledMonoHasCjk ? settledMono : [];
               const settledPmCjk = settledPmHasCjk ? settledPm : [];
-              const [bGd, bKw, bPm] = await Promise.all([
+              const [bGd, bKw, bKg, bPm] = await Promise.all([
                 raceWithTimeout(bGdPromise, 2200, []),
                 raceWithTimeout(bKwPromise, settledKwHasCjk ? 1200 : 2200, []),
-                raceWithTimeout(bPmPromise, 1200, []),
+                raceWithTimeout(bKgPromise, settledKgHasCjk ? 1000 : 1600, []),
+                pmEnabled ? raceWithTimeout(bPmPromise, 1200, []) : Promise.resolve([]),
               ]);
               const mergedKw = bKw.length ? bKw : settledKwCjk;
+              const mergedKg = bKg.length ? bKg : settledKgCjk;
               const mergedPm = bPm.length ? bPm : settledPmCjk;
               const altBridgeArtist =
                 jpBridge.bridgeArtist && jpBridge.bridgeArtist !== jpBridge.artist ? jpBridge.bridgeArtist : "";
@@ -5578,11 +5707,11 @@ export default {
                   }
                   return normalizeCjkCore(raw.slice(0, -bridgedSuffix.length)) === jpBridge.cjkCore;
                 });
-              const rankBridged = (gdRows, kwRows, pmRows) => {
+              const rankBridged = (gdRows, kwRows, kgRows, pmRows) => {
                 // Bridge BEFORE ranking so mixed-script artist credits unify into shared songKeys
-                // (enabling gd<->kw<->mono fb chains) and exact bridged titles outrank retained Wave 1 cuts.
+                // (enabling gd<->kw<->kg<->mono fb chains) and exact bridged titles outrank retained Wave 1 cuts.
                 const bridgedWave2 = applyBilingualTitleBridge(
-                  [...gdRows, ...kwRows, ...pmRows, ...settledMono],
+                  [...gdRows, ...kwRows, ...kgRows, ...pmRows, ...settledMono],
                   jpBridge,
                   jpBridge.artist,
                 );
@@ -5594,32 +5723,29 @@ export default {
                   preferFastCd,
                 });
               };
-              if (bGd.length + mergedKw.length + mergedPm.length + settledMonoCjk.length > 0) {
-                const bridgedRanked = rankBridged(bGd, mergedKw, mergedPm);
+              if (bGd.length + mergedKw.length + mergedKg.length + mergedPm.length + settledMonoCjk.length > 0) {
+                const bridgedRanked = rankBridged(bGd, mergedKw, mergedKg, mergedPm);
                 if (bridgedRanked.length > 0 && hasValidBridgedHit(bridgedRanked)) {
                   bridgeSucceeded = true;
                   fastCutoffUsed = false;
                   initialRanked = bridgedRanked;
-                  // Backfill slower bridged sources (e.g. gd/kw/pm) into cache once they finish.
+                  // Backfill slower bridged sources (e.g. gd/kw/kg/pm) into cache once they finish.
                   if (ctx && typeof ctx.waitUntil === "function") {
                     ctx.waitUntil(
-                      Promise.all([bGdPromise, bKwPromise, bPmPromise])
-                        .then(([fullBGd, fullBKw, fullBPm]) => {
+                      Promise.all([bGdPromise, bKwPromise, bKgPromise, bPmPromise])
+                        .then(([fullBGd, fullBKw, fullBKg, fullBPm]) => {
                           const finalKw = fullBKw.length ? fullBKw : settledKwCjk;
+                          const finalKg = fullBKg.length ? fullBKg : settledKgCjk;
                           const finalPm = fullBPm.length ? fullBPm : settledPmCjk;
                           const gainedSource =
                             fullBGd.length > bGd.length ||
                             (bKw.length === 0 && fullBKw.length > 0) ||
+                            (bKg.length === 0 && fullBKg.length > 0) ||
                             (bPm.length === 0 && fullBPm.length > 0);
                           if (gainedSource) {
-                            const enriched = rankBridged(fullBGd, finalKw, finalPm);
+                            const enriched = rankBridged(fullBGd, finalKw, finalKg, finalPm);
                             if (enriched.length > 0 && hasValidBridgedHit(enriched)) {
-                              deleteL1(emptyCacheKey);
-                              const envObj = { v: enriched, at: Date.now(), backfill: true };
-                              setL1(searchCacheKey, envObj, TTL_SEARCH_STALE_MS);
-                              if (edgeCacheEnabled) {
-                                putEdgeCache(searchCacheKey, envObj, TTL_SEARCH_STALE_MS, ctx);
-                              }
+                              writeSearchBackfillCache(searchCacheKey, emptyCacheKey, enriched, edgeCacheEnabled, ctx);
                             }
                           }
                         })
@@ -5646,19 +5772,23 @@ export default {
           // were circuit-open, probe them anyway so temporary bursts never cause a total blackout.
           if (initialRanked.length === 0 && hadOpenCircuit) {
             fastCutoffUsed = false;
-            const [retryGd, retryKw, retryMono, retryPm] = await Promise.all([
+            const [retryGd, retryKw, retryKg, retryMono, retryPm] = await Promise.all([
               isCircuitOpen("gd") ? safeList(() => searchGdNetease(cjkQuery, ctx, { ignoreCircuit: true, env })) : [],
               isCircuitOpen("kw") ? safeList(() => searchKuwo(cjkQuery, ctx, { ignoreCircuit: true, env })) : [],
-              isCircuitOpen("mono") ? safeList(() => searchMonochrome(effectiveQuery, ctx, { ignoreCircuit: true, env })) : [],
+              isCircuitOpen("kg") ? safeList(() => searchKugou(cjkQuery, ctx, { ignoreCircuit: true, env })) : [],
+              monoEnabled && isCircuitOpen("mono")
+                ? safeList(() => searchMonochrome(effectiveQuery, ctx, { ignoreCircuit: true, env }))
+                : [],
               pmEnabled && isCircuitOpen("pm")
                 ? safeList(() => searchPencari(cjkQuery, { preferFastCd, strictOnly, ignoreCircuit: true, env }, ctx))
                 : [],
             ]);
             if (retryGd.length) gd = retryGd;
             if (retryKw.length) kw = retryKw;
+            if (retryKg.length) kg = retryKg;
             if (retryMono.length) mono = retryMono;
             if (retryPm.length) pm = retryPm;
-            initialRanked = rankAll(gd, kw, mono, pm, archive);
+            initialRanked = rankAll(gd, kw, kg, mono, pm, archive);
           }
 
           // Backfill complete results (with artwork, duration, and cross-source fb chains)
@@ -5666,20 +5796,17 @@ export default {
           didFastCutoff = fastCutoffUsed;
           if (fastCutoffUsed && ctx && typeof ctx.waitUntil === "function") {
             ctx.waitUntil(
-              Promise.all([gdPromise, kwPromise, monoPromise, pmPromise, archivePromise])
-                .then(([fullGd, fullKw, fullMono, fullPm, fullIa]) => {
+              Promise.all([gdPromise, kwPromise, kgPromise, monoPromise, pmPromise, archivePromise])
+                .then(([fullGd, fullKw, fullKg, fullMono, fullPm, fullIa]) => {
                   const bestKw = fullKw.length >= kw.length ? fullKw : kw;
-                  const fullCount = fullGd.length + bestKw.length + fullMono.length + fullPm.length + fullIa.length;
-                  const initCount = gd.length + kw.length + mono.length + pm.length + archive.length;
+                  const bestKg = fullKg.length >= kg.length ? fullKg : kg;
+                  const fullCount =
+                    fullGd.length + bestKw.length + bestKg.length + fullMono.length + fullPm.length + fullIa.length;
+                  const initCount = gd.length + kw.length + kg.length + mono.length + pm.length + archive.length;
                   if (fullCount > initCount) {
-                    const enriched = rankAll(fullGd, bestKw, fullMono, fullPm, fullIa);
+                    const enriched = rankAll(fullGd, bestKw, bestKg, fullMono, fullPm, fullIa);
                     if (enriched.length > 0) {
-                      deleteL1(emptyCacheKey);
-                      const envObj = { v: enriched, at: Date.now(), backfill: true };
-                      setL1(searchCacheKey, envObj, TTL_SEARCH_STALE_MS);
-                      if (edgeCacheEnabled) {
-                        putEdgeCache(searchCacheKey, envObj, TTL_SEARCH_STALE_MS, ctx);
-                      }
+                      writeSearchBackfillCache(searchCacheKey, emptyCacheKey, enriched, edgeCacheEnabled, ctx);
                     }
                   }
                 })
@@ -5695,8 +5822,9 @@ export default {
       const anySourceDegraded =
         isCircuitOpen("gd") ||
         isCircuitOpen("kw") ||
-        isCircuitOpen("mono") ||
-        (Boolean(getPencariBase(env)) && isCircuitOpen("pm"));
+        isCircuitOpen("kg") ||
+        (monoEnabled && isCircuitOpen("mono")) ||
+        (pmEnabled && isCircuitOpen("pm"));
       if (tracks.length === 0) {
         if (!anySourceDegraded && !skipSearchCache && !didFastCutoff) {
           setL1(emptyCacheKey, true, TTL_EMPTY_SEARCH_MS);
@@ -5933,12 +6061,19 @@ export default {
       const validFallbacks = Array.isArray(parsed.fb)
         ? parsed.fb.filter(isValidSourceRef).slice(0, MAX_EMBEDDED_FALLBACKS)
         : [];
-      const chain = [parsed, ...validFallbacks];
+      const primaryExpectedDur = parsed.d || 0;
+      const isSourceEnabled = (ref) => {
+        const src = ref.s || "ia";
+        if (src === "mono") return Boolean(getMonoBase(env));
+        if (src === "pm") return Boolean(getPencariBase(env));
+        return true;
+      };
+      const chain = [parsed, ...validFallbacks].filter(isSourceEnabled);
+      if (chain.length === 0) return emptyResponse(404);
 
       // Immediately return verified strict FLAC (rank 1); otherwise retain the highest-priority
       // playable candidate across the chain within STREAM_TOTAL_BUDGET_MS so BitChord never hits 45s timeout!
       const streamDeadline = Date.now() + STREAM_TOTAL_BUDGET_MS;
-      const primaryExpectedDur = parsed.d || 0;
       let best = null;
       const circuitSkipped = [];
       for (let i = 0; i < chain.length; i += 1) {
