@@ -1,0 +1,340 @@
+import {
+  BROWSER_UA,
+  CJK_CHAR_RE,
+  HIRES_KBPS_THRESHOLD,
+  LX_MUSIC_UA,
+  MAX_KUWO_SEARCH_BYTES,
+} from "../config.js";
+import { getCachedDirectDoc } from "../cache.js";
+import { isCircuitOpen, recordSourceLatency } from "../metrics.js";
+import {
+  classifyJsonMirrorFailure,
+  fetchJsonWithStatus,
+  readCappedBytes,
+  redirectMirrorOutcome,
+  resolveRedirectMirror,
+  runMirrorPool,
+  safeFetch,
+} from "../net.js";
+import {
+  cleanTrackTitle,
+  decodeHtmlEntities,
+  durationSeconds,
+  encodeId,
+  estimateKbps,
+  getKuwoHaitangwBase,
+  getKuwoNxinxzBase,
+  getKuwoSearchUrl,
+  getNeteaseKxwaBase,
+  isCleanUnencryptedAudio,
+  isExplicitLossyUrl,
+  isSafeUpstreamUrl,
+  normalizeAudioHref,
+  parseBitrateKbps,
+} from "../utils.js";
+
+export function cleanKuwoArtist(raw) {
+  return decodeHtmlEntities(raw)
+    .replace(/\s*&\s*/g, ", ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+const KUWO_VARIANT_PRESERVE_RE =
+  /(?:\b(?:off\s*-?\s*vocal|vocal\s*off|less\s*vocal|without\s*vocal|instrumental|karaoke|backing\s*track|minus\s*one|originally\s+performed\s+by|in\s+the\s+style\s+of|made\s+famous\s+by|tribute\s+to|drumless|a\s*capella|acapella|sped\s+up|slowed|live|bootleg|tv\s*-?\s*size|anime\s*-?\s*size|game\s*-?\s*size|short\s+ver(?:sion)?)\b|(?:^|[^\p{L}\p{N}])inst\.?(?=$|[^\p{L}\p{N}])|伴奏|纯音乐|无人声|消音|翻自|カラオケ|インスト(?:ゥ?ル?メンタル|(?=$|[^\p{Script=Katakana}ー]))|オフ[・\s]?[ボヴ]ーカル|ボーカルオフ|歌なし|ボーカルなし|テレビサイズ|アニメサイズ|ゲームサイズ|ショート\s*(?:サイズ|バージョン|ver\.?)|TV版|动画版)/giu;
+
+function hasVariantTagInText(text, tag) {
+  if (!text || !tag) return false;
+  if (CJK_CHAR_RE.test(tag)) return text.toLowerCase().includes(tag.toLowerCase());
+  const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|[^\\p{L}\\p{N}])${escaped}(?=$|[^\\p{L}\\p{N}])`, "iu").test(text);
+}
+
+export function cleanKuwoTitle(raw) {
+  const full = decodeHtmlEntities(raw);
+  const preservedTags = [];
+  const stripAndPreserve = (text, re) =>
+    text.replace(re, (match) => {
+      const scanText = match.replace(/《[^》]*》/gu, " ");
+      for (const m of scanText.matchAll(KUWO_VARIANT_PRESERVE_RE)) {
+        const cleanedTag = m[0].replace(/^[^\p{L}\p{N}]+/u, "").trim();
+        if (cleanedTag) preservedTags.push(cleanedTag);
+      }
+      return "";
+    });
+  let stripped = stripAndPreserve(full, /\s*[-–—]\s*《[^》]*》.*$/u);
+  stripped = stripAndPreserve(
+    stripped,
+    /\s*[（(][^）)]*(?:TV动画|片尾曲|片头曲|插曲|主题曲|电影|剧场版)[^）)]*[）)]\s*$/u,
+  );
+  let decoded = stripped.replace(/\s+/g, " ").trim() || full;
+  for (const tag of preservedTags) {
+    if (!hasVariantTagInText(decoded, tag)) {
+      decoded = `${decoded} (${tag})`;
+    }
+  }
+  return cleanTrackTitle(decoded);
+}
+
+export function parseKuwoJson(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_KUWO_SEARCH_BYTES) return null;
+  if (trimmed[0] !== "{" && trimmed[0] !== "[") return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    // Fall through to single-quote normalization.
+  }
+  let out = "";
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    const code = ch.charCodeAt(0);
+    if (inSingle) {
+      if (ch === "\\") {
+        const next = trimmed[i + 1];
+        if (next === undefined) break;
+        if (next.charCodeAt(0) < 0x20) {
+          out += " ";
+          i += 1;
+        } else if (next === "'") {
+          out += "'";
+          i += 1;
+        } else if (next === '"') {
+          out += '\\"';
+          i += 1;
+        } else if (/["\\/bfnrtu]/.test(next)) {
+          out += ch + next;
+          i += 1;
+        } else {
+          out += "\\\\" + next;
+          i += 1;
+        }
+      } else if (ch === "'") {
+        out += '"';
+        inSingle = false;
+      } else if (ch === '"') {
+        out += '\\"';
+      } else if (code < 0x20) {
+        out += " ";
+      } else {
+        out += ch;
+      }
+    } else if (inDouble) {
+      if (ch === "\\") {
+        const next = trimmed[i + 1];
+        if (next === undefined) break;
+        if (next.charCodeAt(0) < 0x20) {
+          out += " ";
+          i += 1;
+        } else if (next === "'") {
+          out += "'";
+          i += 1;
+        } else if (/["\\/bfnrtu]/.test(next)) {
+          out += ch + next;
+          i += 1;
+        } else {
+          out += "\\\\" + next;
+          i += 1;
+        }
+      } else if (ch === '"') {
+        out += '"';
+        inDouble = false;
+      } else if (code < 0x20) {
+        out += " ";
+      } else {
+        out += ch;
+      }
+    } else if (ch === "'") {
+      out += '"';
+      inSingle = true;
+    } else if (ch === '"') {
+      out += '"';
+      inDouble = true;
+    } else {
+      out += ch;
+    }
+  }
+  try {
+    return JSON.parse(out);
+  } catch {
+    return null;
+  }
+}
+
+function buildKuwoArtworkUrl(rawPic) {
+  const pic = String(rawPic || "").trim();
+  if (!pic) return undefined;
+  if (/^https?:\/\//i.test(pic)) {
+    const upgraded = pic.replace(/^http:\/\//i, "https://");
+    return isSafeUpstreamUrl(upgraded) ? upgraded : undefined;
+  }
+  if (pic.includes("..") || pic.includes("\\") || !/^[a-z0-9/._-]+$/i.test(pic)) return undefined;
+  const clean = pic.replace(/^\/+/, "").replace(/^120\//, "300/");
+  if (!clean || clean === "." || clean.endsWith("/")) return undefined;
+  return `https://img4.kuwo.cn/star/albumcover/${clean}`;
+}
+
+export async function searchKuwo(q, ctx = null, { ignoreCircuit = false, env = null } = {}) {
+  if (!q || (!ignoreCircuit && isCircuitOpen("kw"))) return [];
+  const base = getKuwoSearchUrl(env);
+  const url = new URL(base);
+  url.searchParams.set("all", q);
+  url.searchParams.set("ft", "music");
+  url.searchParams.set("rformat", "json");
+  url.searchParams.set("encoding", "utf8");
+  url.searchParams.set("pn", "0");
+  url.searchParams.set("rn", "6");
+  url.searchParams.set("vipver", "1");
+
+  const t0 = Date.now();
+  let parsed = null;
+  let status = 0;
+  try {
+    const res = await safeFetch(
+      url,
+      {
+        headers: { "user-agent": BROWSER_UA },
+        signal: AbortSignal.timeout(4500),
+      },
+      fetch,
+      3,
+    );
+    status = res.status;
+    if (res.ok) {
+      const capped = await readCappedBytes(res, MAX_KUWO_SEARCH_BYTES);
+      parsed = parseKuwoJson(new TextDecoder().decode(capped));
+    } else {
+      await res.body?.cancel().catch(() => {});
+    }
+  } catch {
+    status = 0;
+  }
+  const ms = Date.now() - t0;
+  const rows = Array.isArray(parsed?.abslist) ? parsed.abslist : null;
+  const validResponse = Boolean(rows || (parsed && ("TOTAL" in parsed || "HIT" in parsed)));
+  recordSourceLatency("kw", ms, validResponse, status, ctx, "search");
+  if (!rows || rows.length === 0) return [];
+
+  const out = [];
+  for (const item of rows) {
+    if (!item || typeof item !== "object") continue;
+    const dcId = String(item.DC_TARGETID || "").trim();
+    const rid = String(item.MUSICRID || "").replace(/^MUSIC_/i, "").trim();
+    const rawId = dcId && dcId !== "0" ? dcId : rid;
+    const rawName = String(item.SONGNAME || item.NAME || "").trim();
+    if (!rawId || !rawName) continue;
+    const formats = String(item.FORMATS || "");
+    const minfo = String(item.MINFO || "");
+    const hasFlac = /\b(?:AL|HIR|EX)?FLAC\b/i.test(formats) || /format:flac/i.test(minfo);
+    if (!hasFlac) continue;
+
+    const title = cleanKuwoTitle(rawName);
+    if (!title) continue;
+    const artist = cleanKuwoArtist(item.ARTIST || "Kuwo");
+    const album = decodeHtmlEntities(item.ALBUM || "");
+    const duration = durationSeconds(item.DURATION, { isMs: false });
+    const artworkURL = buildKuwoArtworkUrl(item.web_albumpic_short) || buildKuwoArtworkUrl(item.hts_MVPIC);
+
+    let kbps = 950;
+    const sizeMatch = /format:flac,size:([\d.]+)\s*Mb/i.exec(minfo);
+    if (sizeMatch && duration > 0) {
+      const est = estimateKbps(Number(sizeMatch[1]) * 1024 * 1024, duration);
+      if (est > 0) kbps = est;
+    }
+
+    out.push({
+      id: encodeId({ s: "kw", i: rawId, ...(duration ? { d: duration } : {}) }),
+      title,
+      artist: artist || "Kuwo",
+      album,
+      ...(artworkURL ? { artworkURL } : {}),
+      ...(duration ? { duration } : {}),
+      format: "flac",
+      audioQuality: kbps >= HIRES_KBPS_THRESHOLD ? "HI_RES_LOSSLESS" : "LOSSLESS",
+      _source: "kw",
+      _tier: 2,
+      _kbps: kbps,
+    });
+  }
+  return out;
+}
+
+async function resolveKuwo(
+  id,
+  { preferFastCd = false, hasFallback = false, prewarm = false, ctx = null, env = null } = {},
+) {
+  const encId = encodeURIComponent(id);
+  const totalBudgetMs = prewarm ? 3200 : hasFallback ? 4200 : 6200;
+  const buildKwDoc = (href, rawBr) => ({
+    url: href,
+    br: parseBitrateKbps(rawBr) || 950,
+    _losslessCandidate: true,
+  });
+  const jsonKuwoMirror = (name, baseUrl, timeoutMs) => ({
+    name,
+    timeoutMs,
+    run: async (timeout, signal) => {
+      const url = `${baseUrl}?id=${encId}&level=lossless&type=json`;
+      const res = await fetchJsonWithStatus(url, timeout, { "user-agent": BROWSER_UA }, { signal });
+      const payload = res.data?.data || res.data;
+      const href = res.ok ? normalizeAudioHref(payload?.url) : "";
+      if (isCleanUnencryptedAudio(payload, href) && !isExplicitLossyUrl(href)) {
+        return { doc: buildKwDoc(href, payload?.br), status: res.status, ms: res.ms };
+      }
+      return { doc: null, ms: res.ms, ...classifyJsonMirrorFailure(res) };
+    },
+  });
+
+  const mirrors = [
+    {
+      name: "kxwa",
+      timeoutMs: hasFallback ? 2400 : 3200,
+      run: async (timeout, signal) => {
+        const t0 = Date.now();
+        const base = getNeteaseKxwaBase(env);
+        const url = `${base}/?source=kw&songmid=${encId}&quality=flac`;
+        const res = await fetchJsonWithStatus(url, Math.min(timeout, 2200), { "user-agent": LX_MUSIC_UA }, { signal });
+        if (res.ok && res.data?.code === 200) {
+          const href = normalizeAudioHref(res.data?.url);
+          if (isCleanUnencryptedAudio(res.data, href) && !isExplicitLossyUrl(href)) {
+            if (/\/kwplay\.php(?:\?|$)/i.test(href)) {
+              const unwrapRem = timeout - (Date.now() - t0);
+              if (unwrapRem < 250) {
+                return { doc: null, status: 0, ms: Date.now() - t0, aborted: Boolean(signal?.aborted) };
+              }
+              const unwrapped = await resolveRedirectMirror(href, base, {
+                timeoutMs: unwrapRem,
+                headers: { "user-agent": LX_MUSIC_UA },
+                signal,
+                maxHops: 2,
+              });
+              return redirectMirrorOutcome(unwrapped, (uHref) => buildKwDoc(uHref, res.data?.br), {
+                data: res.data,
+                requireNonLossy: true,
+                elapsedMs: Date.now() - t0,
+              });
+            }
+            return { doc: buildKwDoc(href, res.data?.br), status: res.status, ms: Date.now() - t0 };
+          }
+        }
+        return { doc: null, ms: Date.now() - t0, ...classifyJsonMirrorFailure(res) };
+      },
+    },
+    jsonKuwoMirror("haitangw", getKuwoHaitangwBase(env), hasFallback ? 2400 : 3400),
+    jsonKuwoMirror("nxinxz", getKuwoNxinxzBase(env), hasFallback ? 2400 : 3600),
+  ];
+
+  return runMirrorPool("kw", mirrors, {
+    totalBudgetMs,
+    maxMirrors: prewarm ? 2 : 0,
+    allowLastResort: !prewarm,
+    ctx,
+  });
+}
+
+export function getKwDoc(id, ctx, opts = {}) {
+  return getCachedDirectDoc("kw", id, ctx, resolveKuwo, opts);
+}

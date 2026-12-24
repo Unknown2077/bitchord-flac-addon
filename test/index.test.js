@@ -7,7 +7,6 @@ import worker, {
   cleanKuwoTitle,
   cleanSearchQuery,
   cleanTrackTitle,
-  createAlignedHealingStream,
   decodeId,
   detectMp4Codec,
   durationSeconds,
@@ -15,10 +14,8 @@ import worker, {
   estimateKbps,
   extractBilingualTitle,
   getBenchmarkSnapshot,
-  getBlockBounds,
   getMirrorSnapshot,
   getSourceScore,
-  isBadHost,
   isCircuitOpen,
   isEdgeCacheAvailable,
   isMirrorCoolingDown,
@@ -26,19 +23,14 @@ import worker, {
   isSafeUpstreamUrl,
   isValidSourceRef,
   matchRoute,
-  mediaUrl,
-  openFirstSegment,
-  parseContentRangeHeader,
   parseFlacHeader,
   parseKuwoJson,
   parseQualityMode,
-  parseRangeHeader,
   probeMedia,
   rankAndFilterTracks,
   recordMirrorResult,
   recordSourceLatency,
   relevanceScore,
-  resetBadHosts,
   resetMirrorMetrics,
   resetSourceMetrics,
   safeFetch,
@@ -102,25 +94,34 @@ test("search success never clears a circuit opened by streamFailures >= 2", () =
   resetSourceMetrics();
 });
 
-test("Lossy / 404 catalog probes on Monochrome must NOT open its circuit breaker", async () => {
+test("Lossy / 404 catalog probes on Kuwo must NOT open its circuit breaker", async () => {
   resetSourceMetrics();
   const origFetch = globalThis.fetch;
   try {
-    // Serve a 128kbps lossy MP4 response for 3 consecutive probes
     const lossyMp4 = new TextEncoder().encode("....ftypM4A ....moov....mp4a....");
-    globalThis.fetch = async () =>
-      new Response(lossyMp4, {
-        status: 206,
-        headers: { "content-type": "audio/mp4", "content-range": "bytes 0-31/3200000" },
-      });
-    const monoEnv = { MONO_BASE: "https://tracks.monochrome.st" };
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("yy.kxwa.top/lx/api/?source=kw")) {
+        return new Response(
+          JSON.stringify({ code: 200, url: "https://cdn.kuwo.cn/track-lossy.flac" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u === "https://cdn.kuwo.cn/track-lossy.flac") {
+        return new Response(lossyMp4, {
+          status: 206,
+          headers: { "content-type": "audio/mp4", "content-range": "bytes 0-31/3200000" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
     for (let i = 0; i < 3; i += 1) {
-      const id = encodeId({ s: "mono", i: `lossy-${i}`, d: 200 });
-      const res = await worker.fetch(new Request(`https://example.workers.dev/stream/${id}`), monoEnv);
+      const id = encodeId({ s: "kw", i: `lossy-${i}`, d: 200 });
+      const res = await worker.fetch(new Request(`https://example.workers.dev/stream/${id}`));
       assert.equal(res.status, 404);
     }
-    assert.equal(isCircuitOpen("mono"), false);
-    const snap = getBenchmarkSnapshot().find((s) => s.source === "mono");
+    assert.equal(isCircuitOpen("kw"), false);
+    const snap = getBenchmarkSnapshot().find((s) => s.source === "kw");
     assert.equal(snap.streamFailures, 0);
   } finally {
     globalThis.fetch = origFetch;
@@ -128,234 +129,20 @@ test("Lossy / 404 catalog probes on Monochrome must NOT open its circuit breaker
   }
 });
 
-test("5-block pipelined stream fetches each block exactly once (no double-fetch leak)", async () => {
-  const total = 200;
-  const fullData = new Uint8Array(total);
-  fullData.set(buildFlacHeader({ sampleRate: 44100, channels: 2, bitDepth: 16, totalSamples: 44100 * 10 }), 0);
-  for (let i = 26; i < total; i += 1) fullData[i] = i % 251;
-
-  const requestedRanges = [];
-  const blockStore = new Map();
-  const mockFetch = async (_url, opts) => {
-    requestedRanges.push(opts.headers.range);
-    const m = /bytes=(\d+)-(\d+)/.exec(opts.headers.range);
-    const s = Number(m[1]);
-    const e = Number(m[2]);
-    return new Response(fullData.subarray(s, e + 1), {
-      status: 206,
-      headers: { "content-range": `bytes ${s}-${e}/${total}` },
-    });
-  };
-
-  const first = await openFirstSegment({
-    initialDoc: { url: "https://ok.example/file.flac" },
-    start: 0,
-    end: total - 1,
-    totalSize: total,
-    trackId: "multi5",
-    refreshDoc: async () => ({ url: "https://ok.example/file.flac" }),
-    fetchFn: mockFetch,
-    getCachedBlock: async (id, idx) => blockStore.get(`${id}:b${idx}`) || null,
-    firstBlockBytes: 40,
-    blockBytes: 40,
-    maxCachedBlocks: 6,
-  });
-
-  const stream = createAlignedHealingStream({
-    firstSegment: first,
-    start: 0,
-    end: total - 1,
-    totalSize: total,
-    trackId: "multi5",
-    refreshDoc: async () => ({ url: "https://ok.example/file.flac" }),
-    fetchFn: mockFetch,
-    getCachedBlock: async (id, idx) => blockStore.get(`${id}:b${idx}`) || null,
-    putCachedBlock: (id, idx, bytes) => blockStore.set(`${id}:b${idx}`, bytes.slice()),
-    firstBlockBytes: 40,
-    blockBytes: 40,
-    maxCachedBlocks: 6,
-  });
-
-  const out = new Uint8Array(await new Response(stream).arrayBuffer());
-  assert.deepEqual(out, fullData);
-  // 5 blocks of 40 bytes = EXACTLY 5 upstream fetches (0 duplicate fetches!).
-  assert.deepEqual(requestedRanges, [
-    "bytes=0-39",
-    "bytes=40-79",
-    "bytes=80-119",
-    "bytes=120-159",
-    "bytes=160-199",
-  ]);
-  assert.equal(blockStore.size, 5);
-});
-
-test("mid-block failure during prefetched block caches 100% intact bytes (no zero-prefix corruption)", async () => {
-  const total = 120;
-  const fullData = new Uint8Array(total);
-  fullData.set(buildFlacHeader({ sampleRate: 44100, channels: 2, bitDepth: 16, totalSamples: 44100 * 10 }), 0);
-  for (let i = 26; i < total; i += 1) fullData[i] = i + 1;
-
-  const blockStore = new Map();
-  let rotated = 0;
-
-  const mockFetch = async (url, opts) => {
-    const m = /bytes=(\d+)-(\d+)/.exec(opts.headers.range);
-    const s = Number(m[1]);
-    const e = Number(m[2]);
-
-    // Block 1 (40..79) from node-1 delivers 12 bytes then errors mid-block!
-    if (url.includes("node-1") && s === 40) {
-      return new Response(
-        new ReadableStream({
-          start(c) {
-            c.enqueue(fullData.subarray(40, 52));
-            c.error(new Error("Mid-block drop on prefetched block"));
-          },
-        }),
-        { status: 206, headers: { "content-range": `bytes 40-79/${total}` } },
-      );
-    }
-    return new Response(fullData.subarray(s, e + 1), {
-      status: 206,
-      headers: { "content-range": `bytes ${s}-${e}/${total}` },
-    });
-  };
-
-  const first = await openFirstSegment({
-    initialDoc: { url: "https://node-1.example/file.flac" },
-    start: 0,
-    end: total - 1,
-    totalSize: total,
-    trackId: "corrupt-check",
-    refreshDoc: async () => {
-      rotated += 1;
-      return { url: "https://node-2.example/file.flac" };
-    },
-    fetchFn: mockFetch,
-    getCachedBlock: async (id, idx) => blockStore.get(`${id}:b${idx}`) || null,
-    firstBlockBytes: 40,
-    blockBytes: 40,
-    maxCachedBlocks: 6,
-  });
-
-  const stream = createAlignedHealingStream({
-    firstSegment: first,
-    start: 0,
-    end: total - 1,
-    totalSize: total,
-    trackId: "corrupt-check",
-    refreshDoc: async () => {
-      rotated += 1;
-      return { url: "https://node-2.example/file.flac" };
-    },
-    fetchFn: mockFetch,
-    getCachedBlock: async (id, idx) => blockStore.get(`${id}:b${idx}`) || null,
-    putCachedBlock: (id, idx, bytes) => blockStore.set(`${id}:b${idx}`, bytes.slice()),
-    firstBlockBytes: 40,
-    blockBytes: 40,
-    maxCachedBlocks: 6,
-  });
-
-  const out = new Uint8Array(await new Response(stream).arrayBuffer());
-  assert.deepEqual(out, fullData);
-  assert.ok(rotated >= 1);
-  // Cached block 1 MUST match fullData[40..79] byte-for-byte (NOT zero-prefixed!).
-  assert.deepEqual(blockStore.get("corrupt-check:b1"), fullData.subarray(40, 80));
-});
-
-test("blocks beyond MAX_CACHED_BLOCKS (4) or maxCachedBlocks=0 stream in a single tail fetch", () => {
-  const huge = 200 * 1024 * 1024; // 200 MiB Hi-Res track
-  assert.deepEqual(getBlockBounds(0, huge), {
-    blockIdx: 0,
-    blockStart: 0,
-    blockEnd: 512 * 1024 - 1,
-    cacheable: true,
-  });
-  // Block 3 is the last cached block (0..3 = 4 blocks = 12.5 MiB)
-  const b3Start = 512 * 1024 + 2 * (4 * 1024 * 1024);
-  assert.equal(getBlockBounds(b3Start, huge).cacheable, true);
-  // Offset past 12.5 MiB switches to single pass-through tail span up to EOF!
-  const tailStart = 512 * 1024 + 3 * (4 * 1024 * 1024);
-  assert.deepEqual(getBlockBounds(tailStart, huge), {
-    blockIdx: -1,
-    blockStart: tailStart,
-    blockEnd: huge - 1,
-    cacheable: false,
-  });
-  // maxCachedBlocks=0 (*.workers.dev fast path) streams whole Range in 1 fetch from byte 0
-  assert.deepEqual(getBlockBounds(0, huge, 512 * 1024, 4 * 1024 * 1024, 0), {
-    blockIdx: -1,
-    blockStart: 0,
-    blockEnd: huge - 1,
-    cacheable: false,
-  });
-});
-
-test("slow final trailing block does NOT trigger inverted Range 416", async () => {
-  const fullData = new Uint8Array(50);
-  fullData.set(buildFlacHeader({ sampleRate: 44100, channels: 2, bitDepth: 16, totalSamples: 44100 * 10 }), 0);
-  for (let i = 26; i < 50; i += 1) fullData[i] = i;
-
-  const mockFetch = async (_url, opts) => {
-    const m = /bytes=(\d+)-(\d+)/.exec(opts.headers.range);
-    const s = Number(m[1]);
-    const e = Number(m[2]);
-    assert.ok(s <= e, `Inverted range requested: ${opts.headers.range}`);
-    if (s === 40) {
-      // Simulate final 10-byte trailing block taking 50ms (exceeds 20ms grace, < 10KB/s)
-      await new Promise((r) => setTimeout(r, 50));
-    }
-    return new Response(fullData.subarray(s, e + 1), {
-      status: 206,
-      headers: { "content-range": `bytes ${s}-${e}/50` },
-    });
-  };
-
-  const first = await openFirstSegment({
-    initialDoc: { url: "https://ok.example/file.flac" },
-    start: 0,
-    end: 49,
-    totalSize: 50,
-    trackId: "tail-ok",
-    refreshDoc: async () => ({ url: "https://ok.example/file.flac" }),
-    fetchFn: mockFetch,
-    getCachedBlock: async () => null,
-    firstBlockBytes: 40,
-    blockBytes: 40,
-  });
-
-  const stream = createAlignedHealingStream({
-    firstSegment: first,
-    start: 0,
-    end: 49,
-    totalSize: 50,
-    trackId: "tail-ok",
-    refreshDoc: async () => ({ url: "https://ok.example/file.flac" }),
-    fetchFn: mockFetch,
-    getCachedBlock: async () => null,
-    putCachedBlock: null,
-    firstBlockBytes: 40,
-    blockBytes: 40,
-    minBytesPerSec: 100_000,
-    throughputGraceMs: 20,
-  });
-
-  const out = new Uint8Array(await new Response(stream).arrayBuffer());
-  assert.deepEqual(out, fullData);
-});
-
-test("validation, secret prefix, path traversal, empty relevance, and 3h Archive duration", async () => {
-  // #6: Crafted fb: [null] and huge id return 404 (not HTTP 500)
-  const badFbId = encodeId({ s: "gd", i: "", fb: [null, { s: "mono" }] });
+test("validation, secret prefix, empty relevance, duration units, and HEAD enforcement", async () => {
+  const badFbId = encodeId({ s: "gd", i: "", fb: [null, { s: "kw" }] });
   const rBad = await worker.fetch(new Request(`https://example.workers.dev/stream/${badFbId}`));
   assert.equal(rBad.status, 404);
   assert.equal(rBad.headers.get("access-control-allow-origin"), "*");
   assert.equal(isValidSourceRef(null), false);
   assert.equal(isValidSourceRef({ s: "gd", i: "123" }), true);
-  assert.equal(isValidSourceRef({ s: "ia", i: "abc", f: "track.flac" }), true);
-  assert.equal(isValidSourceRef({ s: "ia", i: "abc" }), false);
+  assert.equal(isValidSourceRef({ s: "kw", i: "456" }), true);
+  assert.equal(isValidSourceRef({ s: "kg", i: "abc" }), true);
+  assert.equal(isValidSourceRef({ s: "ia", i: "abc", f: "track.flac" }), false);
+  assert.equal(isValidSourceRef({ i: "abc", f: "track.flac" }), false);
+  assert.equal(isValidSourceRef({ s: "mono", i: "abc" }), false);
+  assert.equal(isValidSourceRef({ s: "pm", i: "abc" }), false);
 
-  // #14: Enforced ADDON_SECRET rejects wrong/missing prefix and accepts exact prefix
   const envWithSecret = { ADDON_SECRET: "my-secret-42" };
   const denied = await worker.fetch(new Request("https://example.workers.dev/manifest.json"), envWithSecret);
   assert.equal(denied.status, 404);
@@ -365,28 +152,11 @@ test("validation, secret prefix, path traversal, empty relevance, and 3h Archive
   );
   assert.equal(allowed.status, 200);
 
-  // #18: Archive path traversal blocked
-  assert.equal(mediaUrl("..", "file.flac"), null);
-  assert.equal(mediaUrl("valid-item", "../secret.flac"), null);
-  assert.equal(
-    mediaUrl("valid-item", "disc 1/01.flac"),
-    "https://archive.org/download/valid-item/disc%201/01.flac",
-  );
-
-  // Empty normalized title/artist must not score +40/+28
   assert.equal(relevanceScore({ title: "Official Audio", artist: "???" }, "Moonlight Sonata", "Beethoven", "moonlight sonata"), 0);
 
-  // #20: 3-hour Archive concert (10800s) stays 10800s when isMs: false
   assert.equal(durationSeconds(10800, { isMs: false }), 10800);
   assert.equal(durationSeconds(240000, { isMs: true }), 240);
 
-  // #22: Multi-range falls back to full 200 OK per RFC 9110
-  assert.deepEqual(parseRangeHeader("bytes=0-10, 20-30", 100), { partial: false, openEnded: true, start: 0, end: 99 });
-  assert.deepEqual(parseRangeHeader("bytes=10-", 100), { partial: true, openEnded: true, start: 10, end: 99 });
-  assert.deepEqual(parseRangeHeader("bytes=10-20", 100), { partial: true, openEnded: false, start: 10, end: 20 });
-  assert.deepEqual(parseContentRangeHeader("bytes 100-199/500"), { start: 100, end: 199, total: 500 });
-
-  // #26: HEAD /search returns 405; HEAD /manifest.json returns 200 with no body
   const headSearch = await worker.fetch(new Request("https://example.workers.dev/search?q=test", { method: "HEAD" }));
   assert.equal(headSearch.status, 405);
   const headMan = await worker.fetch(new Request("https://example.workers.dev/manifest.json", { method: "HEAD" }));
@@ -394,11 +164,11 @@ test("validation, secret prefix, path traversal, empty relevance, and 3h Archive
   assert.equal(await headMan.text(), "");
 });
 
-test("v1.1.5 manifest ETag 304, unknown stream 404, and FLAC-first source ranking", async () => {
+test("v1.2.0 manifest ETag 304, unknown stream 404, and FLAC-first source ranking", async () => {
   resetSourceMetrics();
   const manRes = await worker.fetch(new Request("https://example.workers.dev/manifest.json"));
   const etag = manRes.headers.get("etag");
-  assert.equal(etag, '"v1.1.5"');
+  assert.equal(etag, '"v1.2.0"');
   const manJson = await manRes.json();
   assert.equal(manJson.name, "Lossless FLAC");
   const notMod = await worker.fetch(
@@ -411,28 +181,23 @@ test("v1.1.5 manifest ETag 304, unknown stream 404, and FLAC-first source rankin
   const unknownRes = await worker.fetch(new Request("https://example.workers.dev/stream/nonexistent-id"));
   assert.equal(unknownRes.status, 404);
 
-  // Source ranking prioritizes unthrottled direct FLAC CDNs: gd < kw < kg < ia < mono < pm
+  // Source ranking prioritizes direct FLAC CDNs: gd < kw < kg
   assert.ok(getSourceScore("gd") < getSourceScore("kw"));
   assert.ok(getSourceScore("kw") < getSourceScore("kg"));
-  assert.ok(getSourceScore("kg") < getSourceScore("ia"));
-  assert.ok(getSourceScore("ia") < getSourceScore("mono"));
-  assert.ok(getSourceScore("mono") < getSourceScore("pm"));
 });
 
-test("cachedSwr, rankAndFilterTracks with Archive fb, slow-trickle rotation, and hung-206 rotation", async () => {
+test("cachedSwr, rankAndFilterTracks cross-source fb, and route/helper basics", async () => {
   resetSourceMetrics();
-  // Archive (`s: "ia"`) participates in cross-source fb chain!
   const ranked = rankAndFilterTracks(
     [
-      { id: encodeId({ s: "ia", i: "item1", f: "sonata.flac", d: 369 }), title: "Moonlight Sonata", artist: "Beethoven", duration: 369, format: "flac", _source: "ia", _tier: 3, _kbps: 900 },
+      { id: encodeId({ s: "kg", i: "kg1", d: 369 }), title: "Moonlight Sonata", artist: "Beethoven", duration: 369, format: "flac", _source: "kg", _tier: 2, _kbps: 900 },
       { id: encodeId({ s: "gd", i: "g1" }), title: "Moonlight Sonata", artist: "Beethoven", format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
     ],
     { q: "beethoven moonlight sonata", title: "Moonlight Sonata", artist: "Beethoven" },
   );
   assert.equal(decodeId(ranked[0].id).s, "gd");
-  assert.deepEqual(decodeId(ranked[0].id).fb.map((f) => f.s), ["ia"]);
+  assert.deepEqual(decodeId(ranked[0].id).fb.map((f) => f.s), ["kg"]);
 
-  // SWR stale hit + background refresh
   let clock = 1_000_000;
   let calls = 0;
   const pending = [];
@@ -443,417 +208,20 @@ test("cachedSwr, rankAndFilterTracks with Archive fb, slow-trickle rotation, and
   await Promise.all(pending);
   assert.equal(await cachedSwr("swr2", 1000, 5000, async () => `v${++calls}`, { ctx, now: () => clock }), "v2");
 
-  // Hung 206 stream (headers only, 0 bytes) rotates cleanly
-  let rotated = 0;
-  const res = await openFirstSegment({
-    initialDoc: { url: "https://hung.example/file.flac" },
-    start: 0,
-    end: 99,
-    totalSize: 100,
-    trackId: "hung2",
-    firstBlockBytes: 40,
-    blockBytes: 40,
-    attemptBudgetMs: 80,
-    refreshDoc: async () => {
-      rotated += 1;
-      return { url: "https://healthy.example/file.flac" };
-    },
-    fetchFn: async (url) => {
-      if (url.includes("hung.example")) {
-        return new Response(new ReadableStream({ start() {} }), { status: 206 });
-      }
-      return new Response(new Uint8Array([0x66, 0x4c, 0x61, 0x43]), {
-        status: 206,
-        headers: { "content-range": "bytes 0-39/100" },
-      });
-    },
-    getCachedBlock: async () => null,
-  });
-  assert.equal(res.ok, true);
-  assert.equal(rotated, 1);
-  await res.reader.cancel().catch(() => {});
-
-  // Slow-trickle throughput watchdog rotates off sluggish node mid-block
-  const trickleData = new Uint8Array(100);
-  trickleData.set(buildFlacHeader({ sampleRate: 44100, channels: 2, bitDepth: 16, totalSamples: 44100 * 10 }), 0);
-  for (let i = 26; i < 100; i += 1) trickleData[i] = i;
-
-  let trickleRotations = 0;
-  const trickleFetch = async (url, opts) => {
-    const m = /bytes=(\d+)-(\d+)/.exec(opts.headers.range);
-    const s = Number(m[1]);
-    const e = Number(m[2]);
-    if (url.includes("slow.example") && s === 40) {
-      return new Response(
-        new ReadableStream({
-          async pull(c) {
-            await new Promise((r) => setTimeout(r, 35));
-            c.enqueue(trickleData.subarray(40, 44));
-            await new Promise((r) => setTimeout(r, 35));
-            c.enqueue(trickleData.subarray(44, 48));
-            c.close();
-          },
-        }),
-        { status: 206, headers: { "content-range": "bytes 40-79/100" } },
-      );
-    }
-    return new Response(trickleData.subarray(s, e + 1), {
-      status: 206,
-      headers: { "content-range": `bytes ${s}-${e}/100` },
-    });
-  };
-  const trickleFirst = await openFirstSegment({
-    initialDoc: { url: "https://slow.example/file.flac" },
-    start: 0,
-    end: 99,
-    totalSize: 100,
-    trackId: "trickle-test",
-    refreshDoc: async () => {
-      trickleRotations += 1;
-      return { url: "https://fast.example/file.flac" };
-    },
-    fetchFn: trickleFetch,
-    getCachedBlock: async () => null,
-    firstBlockBytes: 40,
-    blockBytes: 40,
-  });
-  const trickleStream = createAlignedHealingStream({
-    firstSegment: trickleFirst,
-    start: 0,
-    end: 99,
-    totalSize: 100,
-    trackId: "trickle-test",
-    refreshDoc: async () => {
-      trickleRotations += 1;
-      return { url: "https://fast.example/file.flac" };
-    },
-    fetchFn: trickleFetch,
-    getCachedBlock: async () => null,
-    putCachedBlock: null,
-    firstBlockBytes: 40,
-    blockBytes: 40,
-    minBytesPerSec: 50_000,
-    throughputGraceMs: 25,
-  });
-  const trickleOut = new Uint8Array(await new Response(trickleStream).arrayBuffer());
-  assert.deepEqual(trickleOut, trickleData);
-  assert.ok(trickleRotations >= 1);
-
-  // Miscellaneous helper checks
   assert.deepEqual(parseQualityMode("strict"), { preferFastCd: false, strictOnly: true });
   assert.equal(cleanTrackTitle("02. Moonlight Sonata.flac"), "Moonlight Sonata");
   assert.equal(estimateKbps(44_903_048, 200), 1796);
-  assert.deepEqual(matchRoute("/secret/play/pm/xyz"), { route: "play_pm", id: "xyz", prefix: "/secret" });
-});
-
-test("chunk-by-chunk backpressure and pause never trip throughput watchdog", async () => {
-  const total = 120;
-  const fullData = new Uint8Array(total);
-  fullData.set(buildFlacHeader({ sampleRate: 44100, channels: 2, bitDepth: 16, totalSamples: 44100 * 10 }), 0);
-  for (let i = 26; i < total; i += 1) fullData[i] = i;
-
-  let chunksEmittedByUpstream = 0;
-  const mockFetch = async () => {
-    let pos = 0;
-    return new Response(
-      new ReadableStream({
-        pull(c) {
-          if (pos >= total) {
-            c.close();
-            return;
-          }
-          chunksEmittedByUpstream += 1;
-          c.enqueue(fullData.subarray(pos, Math.min(total, pos + 20)));
-          pos += 20;
-        },
-      }),
-      { status: 206, headers: { "content-range": `bytes 0-${total - 1}/${total}` } },
-    );
-  };
-
-  const first = await openFirstSegment({
-    initialDoc: { url: "https://cdn.example/file.flac" },
-    start: 0,
-    end: total - 1,
-    totalSize: total,
-    trackId: "bp-test",
-    refreshDoc: async () => ({ url: "https://cdn.example/file.flac" }),
-    fetchFn: mockFetch,
-    getCachedBlock: null,
-    firstBlockBytes: total,
-    blockBytes: total,
-    maxCachedBlocks: 0, // pass-through tail mode
-  });
-
-  const stream = createAlignedHealingStream({
-    firstSegment: first,
-    start: 0,
-    end: total - 1,
-    totalSize: total,
-    trackId: "bp-test",
-    refreshDoc: async () => ({ url: "https://cdn.example/file.flac" }),
-    fetchFn: mockFetch,
-    getCachedBlock: null,
-    putCachedBlock: null,
-    firstBlockBytes: total,
-    blockBytes: total,
-    maxCachedBlocks: 0,
-    minBytesPerSec: 100_000,
-    throughputGraceMs: 30,
-  });
-
-  const reader = stream.getReader();
-  const c1 = await reader.read();
-  assert.equal(c1.done, false);
-  // Simulate user pausing playback for 80ms (> 30ms throughputGraceMs):
-  // upstream must NOT drain remaining chunks AND watchdog must NOT trip!
-  await new Promise((r) => setTimeout(r, 80));
-  assert.ok(chunksEmittedByUpstream < 5, `Upstream drained without backpressure: ${chunksEmittedByUpstream}`);
-
-  const collected = [c1.value];
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    collected.push(value);
-  }
-  const merged = new Uint8Array(collected.reduce((a, b) => a + b.byteLength, 0));
-  let off = 0;
-  for (const ch of collected) {
-    merged.set(ch, off);
-    off += ch.byteLength;
-  }
-  assert.deepEqual(merged, fullData);
-});
-
-test("client cancel (mid-stream and pre-pull) never poisons badHosts or pm circuit and aborts upstream", async () => {
-  resetSourceMetrics();
-  resetBadHosts();
-  const hostUrl = "https://healthy-node.example/audio.flac";
-
-  // Pre-pull cancel (H3): aborts pendingFirst.controller and cancels reader!
-  let preAborted = false;
-  let preCancelled = false;
-  const ctrl = new AbortController();
-  ctrl.signal.addEventListener("abort", () => {
-    preAborted = true;
-  });
-  const preStream = createAlignedHealingStream({
-    firstSegment: {
-      ok: true,
-      reader: {
-        cancel: async () => {
-          preCancelled = true;
-        },
-        read: async () => new Promise(() => {}),
-      },
-      firstBytes: new Uint8Array([1, 2, 3, 4]),
-      controller: ctrl,
-      sourceUrl: hostUrl,
-      segEnd: 99,
-      upstreamEnd: 99,
-      blockIdx: 0,
-      blockStart: 0,
-      blockEnd: 99,
-      cacheable: false,
-      totalSize: 100,
-      doc: { url: hostUrl },
-    },
-    start: 0,
-    end: 99,
-    totalSize: 100,
-    trackId: "h3-cancel",
-    refreshDoc: async () => ({ url: hostUrl }),
-    getCachedBlock: null,
-    putCachedBlock: null,
-  });
-  await preStream.cancel();
-  assert.equal(preAborted, true);
-  assert.equal(preCancelled, true);
-
-  // Mid-stream cancel x3 (C2): must NOT mark healthy node bad or increment pm streamFailures!
-  for (let i = 0; i < 3; i += 1) {
-    const mockFetch = async (_u, opts) =>
-      new Response(
-        new ReadableStream({
-          start(c) {
-            c.enqueue(new Uint8Array([0x66, 0x4c, 0x61, 0x43, 0, 0, 0, 0]));
-          },
-          pull() {
-            return new Promise((_res, rej) => {
-              opts.signal?.addEventListener("abort", () => rej(new Error("aborted")));
-            });
-          },
-        }),
-        { status: 206, headers: { "content-range": "bytes 0-99/100" } },
-      );
-
-    const first = await openFirstSegment({
-      initialDoc: { url: hostUrl },
-      start: 0,
-      end: 99,
-      totalSize: 100,
-      trackId: `c2-${i}`,
-      refreshDoc: async () => ({ url: hostUrl }),
-      fetchFn: mockFetch,
-      getCachedBlock: null,
-      firstBlockBytes: 100,
-      blockBytes: 100,
-    });
-    const st = createAlignedHealingStream({
-      firstSegment: first,
-      start: 0,
-      end: 99,
-      totalSize: 100,
-      trackId: `c2-${i}`,
-      refreshDoc: async () => ({ url: hostUrl }),
-      fetchFn: mockFetch,
-      getCachedBlock: null,
-      putCachedBlock: null,
-      firstBlockBytes: 100,
-      blockBytes: 100,
-    });
-    const rdr = st.getReader();
-    await rdr.read(); // first chunk
-    const pendingRead = rdr.read().catch(() => {});
-    await rdr.cancel();
-    await pendingRead;
-  }
-
-  assert.equal(isBadHost(hostUrl), false);
-  assert.equal(isCircuitOpen("pm"), false);
-  const pmSnap = getBenchmarkSnapshot().find((s) => s.source === "pm");
-  assert.equal(pmSnap.streamFailures, 0);
-  resetSourceMetrics();
-  resetBadHosts();
-});
-
-test("verifiedTotal > reportedSize, early EOF on prefetch rotates, and shortened Content-Range continues cleanly", async () => {
-  resetSourceMetrics();
-  resetBadHosts();
-
-  // M2: Upstream caps each Range reply to 30 bytes (cr.end < segEnd) -> must succeed with 0 failures & 0 rotations!
-  const full = new Uint8Array(100);
-  full.set(buildFlacHeader({ sampleRate: 44100, channels: 2, bitDepth: 16, totalSamples: 44100 * 10 }), 0);
-  for (let i = 26; i < 100; i += 1) full[i] = i;
-
-  let m2Rotations = 0;
-  const m2Fetch = async (_u, opts) => {
-    const m = /bytes=(\d+)-(\d+)/.exec(opts.headers.range);
-    const s = Number(m[1]);
-    const e = Math.min(Number(m[2]), s + 29, 99);
-    return new Response(full.subarray(s, e + 1), {
-      status: 206,
-      headers: { "content-range": `bytes ${s}-${e}/100` },
-    });
-  };
-  // H1: reportedSize=60 < verifiedTotal=100 with openEnded=true!
-  const first = await openFirstSegment({
-    initialDoc: { url: "https://cap.example/file.flac" },
-    start: 0,
-    end: 59,
-    openEnded: true,
-    totalSize: 60,
-    trackId: "h1-m2",
-    refreshDoc: async () => {
-      m2Rotations += 1;
-      return { url: "https://cap.example/file.flac" };
-    },
-    fetchFn: m2Fetch,
-    getCachedBlock: null,
-    firstBlockBytes: 100,
-    blockBytes: 100,
-  });
-  assert.equal(first.ok, true);
-  assert.equal(first.totalSize, 100);
-  assert.equal(first.segEnd, 99);
-
-  const st = createAlignedHealingStream({
-    firstSegment: first,
-    start: 0,
-    end: 99,
-    totalSize: 100,
-    trackId: "h1-m2",
-    refreshDoc: async () => {
-      m2Rotations += 1;
-      return { url: "https://cap.example/file.flac" };
-    },
-    fetchFn: m2Fetch,
-    getCachedBlock: null,
-    putCachedBlock: null,
-    firstBlockBytes: 100,
-    blockBytes: 100,
-  });
-  const out = new Uint8Array(await new Response(st).arrayBuffer());
-  assert.deepEqual(out, full);
-  assert.equal(m2Rotations, 0);
-  assert.equal(isBadHost("https://cap.example/file.flac"), false);
-
-  // H2: Clean early EOF on prefetched Block 1 MUST mark dead host bad and rotate!
-  let h2Rotations = 0;
-  const h2Fetch = async (url, opts) => {
-    const m = /bytes=(\d+)-(\d+)/.exec(opts.headers.range);
-    const s = Number(m[1]);
-    const e = Number(m[2]);
-    if (url.includes("dead-pre.example") && s === 40) {
-      // Clean EOF after 10 bytes (no error thrown)
-      return new Response(full.subarray(40, 50), {
-        status: 206,
-        headers: { "content-range": "bytes 40-79/100" },
-      });
-    }
-    return new Response(full.subarray(s, e + 1), {
-      status: 206,
-      headers: { "content-range": `bytes ${s}-${e}/100` },
-    });
-  };
-  const h2First = await openFirstSegment({
-    initialDoc: { url: "https://dead-pre.example/file.flac" },
-    start: 0,
-    end: 99,
-    totalSize: 100,
-    trackId: "h2-eof",
-    refreshDoc: async () => {
-      h2Rotations += 1;
-      return { url: "https://good-pre.example/file.flac" };
-    },
-    fetchFn: h2Fetch,
-    getCachedBlock: null,
-    firstBlockBytes: 40,
-    blockBytes: 40,
-  });
-  const h2Stream = createAlignedHealingStream({
-    firstSegment: h2First,
-    start: 0,
-    end: 99,
-    totalSize: 100,
-    trackId: "h2-eof",
-    refreshDoc: async () => {
-      h2Rotations += 1;
-      return { url: "https://good-pre.example/file.flac" };
-    },
-    fetchFn: h2Fetch,
-    getCachedBlock: null,
-    putCachedBlock: null,
-    firstBlockBytes: 40,
-    blockBytes: 40,
-  });
-  const h2Out = new Uint8Array(await new Response(h2Stream).arrayBuffer());
-  assert.deepEqual(h2Out, full);
-  assert.ok(h2Rotations >= 1);
-  assert.equal(isBadHost("https://dead-pre.example/file.flac"), true);
-  resetSourceMetrics();
-  resetBadHosts();
+  assert.deepEqual(matchRoute("/secret/stream/xyz"), { route: "stream", id: "xyz", prefix: "/secret" });
+  assert.deepEqual(matchRoute("/secret/play/pm/xyz"), { route: "not_found" });
 });
 
 test("security guards, ID3v2 FLAC, ALAC MP4 tail, word-boundary live penalty, circuit reset, and workers.dev cache", async () => {
   resetSourceMetrics();
 
-  // H4: Invalid ref.d rejected
-  assert.equal(isValidSourceRef({ s: "mono", i: "1", d: 0.01 }), false);
-  assert.equal(isValidSourceRef({ s: "mono", i: "1", d: 999999 }), false);
-  assert.equal(isValidSourceRef({ s: "mono", i: "1", d: 210 }), true);
+  assert.equal(isValidSourceRef({ s: "gd", i: "1", d: 0.01 }), false);
+  assert.equal(isValidSourceRef({ s: "gd", i: "1", d: 999999 }), false);
+  assert.equal(isValidSourceRef({ s: "gd", i: "1", d: 210 }), true);
 
-  // H5: SSRF / private IP / non-HTTP blocked
   assert.equal(isSafeUpstreamUrl("https://cdn.example/song.flac"), true);
   assert.equal(isSafeUpstreamUrl("http://127.0.0.1/secret"), false);
   assert.equal(isSafeUpstreamUrl("http://169.254.169.254/latest/meta-data/"), false);
@@ -861,7 +229,6 @@ test("security guards, ID3v2 FLAC, ALAC MP4 tail, word-boundary live penalty, ci
   assert.equal(isSafeUpstreamUrl("http://[::1]/x"), false);
   assert.equal(isSafeUpstreamUrl("file:///etc/passwd"), false);
 
-  // M3: ID3v2-tagged FLAC parses cleanly
   const flacCore = buildFlacHeader({ sampleRate: 44100, channels: 2, bitDepth: 16, totalSamples: 44100 * 180 });
   const id3Flac = new Uint8Array(10 + 16 + flacCore.length);
   id3Flac.set([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 16], 0);
@@ -870,7 +237,6 @@ test("security guards, ID3v2 FLAC, ALAC MP4 tail, word-boundary live penalty, ci
   assert.equal(parsedId3?.codec, "flac");
   assert.equal(parsedId3?.bitDepth, 16);
 
-  // M3: MP4 32 KiB tail probe returning 429/503 returns rate_limited/error (NOT mp4_lossy/hq_lossy!)
   const origFetch = globalThis.fetch;
   try {
     const ftypHead = new TextEncoder().encode("....ftypmp42....mdat" + "x".repeat(4096));
@@ -892,7 +258,6 @@ test("security guards, ID3v2 FLAC, ALAC MP4 tail, word-boundary live penalty, ci
     assert.equal(probedAlac.info.codec, "alac");
     assert.equal(probedAlac.info.isLossless, true);
 
-    // H3: 429 on tail probe MUST return rate_limited (not mp4_lossy)
     globalThis.fetch = async (_u, opts) => {
       if (opts.headers.range.startsWith("bytes=0-")) {
         return new Response(ftypHead, {
@@ -908,14 +273,11 @@ test("security guards, ID3v2 FLAC, ALAC MP4 tail, word-boundary live penalty, ci
     globalThis.fetch = origFetch;
   }
 
-  // "Alive", "Believe", "Oblivion" must NOT get penalized by "live"
   assert.equal(relevanceScore({ title: "Alive", artist: "Demo Band" }, "Alive", "Demo Band", "demo band alive"), 100);
   assert.equal(relevanceScore({ title: "Alive (Live at Studio)", artist: "Demo Band" }, "Alive", "Demo Band", "demo band alive"), 58);
 
-  // M6: workers.dev bypasses no-op caches.default
   assert.equal(isEdgeCacheAvailable("my-addon.example.workers.dev"), false);
 
-  // M7: Stream success resets streamFailures from 3 -> 0 so 1 search timeout doesn't re-open circuit
   recordSourceLatency("gd", 5000, false, 503, null, "stream");
   recordSourceLatency("gd", 5000, false, 503, null, "stream");
   recordSourceLatency("gd", 5000, false, 503, null, "stream");
@@ -930,18 +292,16 @@ test("security guards, ID3v2 FLAC, ALAC MP4 tail, word-boundary live penalty, ci
   const durRanked = rankAndFilterTracks(
     [
       { id: encodeId({ s: "gd", i: "g1", d: 180 }), title: "Alive", artist: "Demo Band", duration: 180, format: "flac", _source: "gd", _tier: 2, _kbps: 950 },
-      { id: encodeId({ s: "ia", i: "item1", f: "alive.flac", d: 600 }), title: "Alive", artist: "Demo Band", duration: 600, format: "flac", _source: "ia", _tier: 3, _kbps: 900 },
+      { id: encodeId({ s: "kw", i: "k1", d: 600 }), title: "Alive", artist: "Demo Band", duration: 600, format: "flac", _source: "kw", _tier: 2, _kbps: 900 },
     ],
     { q: "demo band alive", title: "Alive", artist: "Demo Band" },
   );
   assert.equal(decodeId(durRanked[0].id).fb, undefined);
 });
 
-test("E2E worker.fetch for OPTIONS, POST 405, /benchmark, /play/pm (HTML guard + 206 + 416), and pm->fb failover", async () => {
+test("E2E worker.fetch for OPTIONS, POST 405, /benchmark, and gd MP3 -> kw FLAC failover", async () => {
   resetSourceMetrics();
-  resetBadHosts();
 
-  // OPTIONS & POST 405 & /benchmark
   const opt = await worker.fetch(new Request("https://example.workers.dev/search", { method: "OPTIONS" }));
   assert.equal(opt.status, 204);
   const post = await worker.fetch(new Request("https://example.workers.dev/search", { method: "POST" }));
@@ -949,8 +309,8 @@ test("E2E worker.fetch for OPTIONS, POST 405, /benchmark, /play/pm (HTML guard +
   const bench = await worker.fetch(new Request("https://example.workers.dev/benchmark"));
   assert.equal(bench.status, 200);
   const benchJson = await bench.json();
-  assert.equal(benchJson.version, "1.1.5");
-  assert.equal(benchJson.ranking.length, 6);
+  assert.equal(benchJson.version, "1.2.0");
+  assert.equal(benchJson.ranking.length, 3);
   assert.ok(Array.isArray(benchJson.mirrors?.gd) && benchJson.mirrors.gd.length === 5);
   assert.ok(Array.isArray(benchJson.mirrors?.kw) && benchJson.mirrors.kw.length === 3);
   assert.ok(Array.isArray(benchJson.mirrors?.kg) && benchJson.mirrors.kg.length === 1);
@@ -960,100 +320,45 @@ test("E2E worker.fetch for OPTIONS, POST 405, /benchmark, /play/pm (HTML guard +
     const flacBytes = new Uint8Array(64);
     flacBytes.set(buildFlacHeader({ sampleRate: 44100, channels: 2, bitDepth: 16, totalSamples: 44100 * 180 }), 0);
 
-    globalThis.fetch = async (url, opts) => {
+    globalThis.fetch = async (url) => {
       const u = String(url);
-      // H5 pass-through XSS test: pm track with size=0 serving text/html MUST be rejected with 502!
-      if (u.includes("/stream/xss-id")) {
-        return new Response(JSON.stringify({ url: "https://evil.example/page", size: 0, format: "flac" }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
-      }
-      if (u === "https://evil.example/page") {
-        return new Response("<script>alert(1)</script>", {
-          status: 200,
-          headers: { "content-type": "text/html" },
-        });
-      }
-      // M4: pm returns 320 kbps MP3, but fb has valid FLAC on mono -> MUST fail over to mono FLAC!
-      if (u.includes("/stream/pm-mp3-id")) {
+      if (u.includes("yy.kxwa.top/lx/api/?source=wy&songmid=gd-mp3-only")) {
         return new Response(
-          JSON.stringify({ url: "https://cdn.example/song.mp3", format: "mp3", kbps: 320, size: 8_000_000 }),
+          JSON.stringify({ code: 200, url: "https://cdn.example/song.mp3", br: 320 }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
-      if (u.includes("tracks.monochrome.st/track/mono-flac-1")) {
+      if (u.includes("yy.kxwa.top/lx/api/?source=kw&songmid=kw-flac-1")) {
+        return new Response(
+          JSON.stringify({ code: 200, url: "https://cdn.kuwo.cn/kw-flac-1.flac", br: 980 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u === "https://cdn.kuwo.cn/kw-flac-1.flac") {
         return new Response(flacBytes, {
           status: 206,
           headers: { "content-type": "audio/flac", "content-range": "bytes 0-63/20000000" },
         });
       }
-      // E2E /play/pm 206 + 416
-      if (u.includes("/stream/pm-ok-id")) {
-        return new Response(
-          JSON.stringify({ url: "https://cdn.example/ok.flac", format: "flac", size: 64, mimeType: "audio/flac" }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      if (u === "https://cdn.example/ok.flac") {
-        const m = /bytes=(\d+)-(\d+)/.exec(opts?.headers?.range || "bytes=0-63");
-        const s = Number(m[1]);
-        const e = Number(m[2]);
-        return new Response(flacBytes.subarray(s, e + 1), {
-          status: 206,
-          headers: { "content-range": `bytes ${s}-${e}/64` },
-        });
-      }
       return new Response(null, { status: 404 });
     };
 
-    const pmEnv = { PENCARI_BASE: "https://pm.example/music", MONO_BASE: "https://tracks.monochrome.st" };
-
-    // Unset PENCARI_BASE disables pm cleanly (404 without tripping pm circuit)
-    const noPmRes = await worker.fetch(new Request("https://example.workers.dev/play/pm/pm-ok-id"));
-    assert.equal(noPmRes.status, 404);
-    assert.equal(isCircuitOpen("pm"), false);
-
-    // H5: HTML pass-through rejected (502)
-    const xssRes = await worker.fetch(new Request("https://example.workers.dev/play/pm/xss-id"), pmEnv);
-    assert.equal(xssRes.status, 502);
-
-    // M4: pm MP3 fails over to mono FLAC in one /stream call
-    const m4Id = encodeId({ s: "pm", i: "pm-mp3-id", fb: [{ s: "mono", i: "mono-flac-1", d: 180 }] });
-    const m4Res = await worker.fetch(new Request(`https://example.workers.dev/stream/${m4Id}`), pmEnv);
-    assert.equal(m4Res.status, 200);
-    const m4Json = await m4Res.json();
-    assert.equal(m4Json.codec, "flac");
-    assert.equal(m4Json.isLossless, true);
-
-    // /play/pm 206 + exact Content-Length + 416
-    const ok206 = await worker.fetch(
-      new Request("https://example.workers.dev/play/pm/pm-ok-id", { headers: { range: "bytes=10-39" } }),
-      pmEnv,
-    );
-    assert.equal(ok206.status, 206);
-    assert.equal(ok206.headers.get("content-length"), "30");
-    assert.equal(ok206.headers.get("content-range"), "bytes 10-39/64");
-    assert.equal(ok206.headers.get("x-content-type-options"), "nosniff");
-    assert.deepEqual(new Uint8Array(await ok206.arrayBuffer()), flacBytes.subarray(10, 40));
-
-    const bad416 = await worker.fetch(
-      new Request("https://example.workers.dev/play/pm/pm-ok-id", { headers: { range: "bytes=999-1000" } }),
-      pmEnv,
-    );
-    assert.equal(bad416.status, 416);
+    const failId = encodeId({ s: "gd", i: "gd-mp3-only", fb: [{ s: "kw", i: "kw-flac-1", d: 180 }] });
+    const failRes = await worker.fetch(new Request(`https://example.workers.dev/stream/${failId}`));
+    assert.equal(failRes.status, 200);
+    const failJson = await failRes.json();
+    assert.equal(failJson.codec, "flac");
+    assert.equal(failJson.isLossless, true);
+    assert.equal(failJson.url, "https://cdn.kuwo.cn/kw-flac-1.flac");
   } finally {
     globalThis.fetch = origFetch;
     resetSourceMetrics();
-    resetBadHosts();
   }
 });
 
-test("SSRF redirect guard, ID3v2 follow-up probe, upstream 416, strict FLAC-only, and FixedLengthStream", async () => {
+test("SSRF redirect guard, ID3v2 follow-up probe, strict FLAC-only, and 3-source failover chain", async () => {
   resetSourceMetrics();
-  resetBadHosts();
 
-  // H1: Trailing-dot FQDNs, IPv4 multicast/broadcast, IPv6 compat/NAT64/6to4/multicast/site-local blocked
   for (const bad of [
     "http://localhost./x",
     "http://metadata.google.internal./x",
@@ -1069,7 +374,6 @@ test("SSRF redirect guard, ID3v2 follow-up probe, upstream 416, strict FLAC-only
     assert.equal(isSafeUpstreamUrl(bad), false, `Expected blocked: ${bad}`);
   }
 
-  // H1: safeFetch rejects 302 redirect to metadata IP
   await assert.rejects(
     safeFetch(
       "https://public.example/audio.flac",
@@ -1084,163 +388,17 @@ test("SSRF redirect guard, ID3v2 follow-up probe, upstream 416, strict FLAC-only
     /Blocked unsafe upstream URL/,
   );
 
-  // M5: '.' and '..' rejected on mono/pm and /play/pm/%2e%2e
-  assert.equal(isValidSourceRef({ s: "mono", i: ".." }), false);
-  assert.equal(isValidSourceRef({ s: "pm", i: "." }), false);
-  assert.equal((await worker.fetch(new Request("https://example.workers.dev/play/pm/%2e%2e"))).status, 404);
+  assert.equal(isValidSourceRef({ s: "gd", i: ".." }), false);
+  assert.equal(isValidSourceRef({ s: "kw", i: "." }), false);
+  assert.equal(isValidSourceRef({ s: "kg", i: ".." }), false);
 
-  // H4: Single non-first-block open failure records streamFailures === 1 (does NOT immediately trip circuit!)
-  const full = new Uint8Array(100);
-  full.set(buildFlacHeader({ sampleRate: 44100, channels: 2, bitDepth: 16, totalSamples: 44100 * 10 }), 0);
-  for (let i = 26; i < 100; i += 1) full[i] = i;
-
-  let b1Fails = 0;
-  const h4Fetch = async (url, opts) => {
-    const m = /bytes=(\d+)-(\d+)/.exec(opts.headers.range);
-    const s = Number(m[1]);
-    const e = Number(m[2]);
-    if (s === 40 && b1Fails === 0) {
-      b1Fails += 1;
-      return new Response(null, { status: 503 });
-    }
-    return new Response(full.subarray(s, e + 1), {
-      status: 206,
-      headers: { "content-range": `bytes ${s}-${e}/100` },
-    });
-  };
-  const h4First = await openFirstSegment({
-    initialDoc: { url: "https://h4-a.example/file.flac" },
-    start: 0,
-    end: 99,
-    totalSize: 100,
-    trackId: "h4-count",
-    refreshDoc: async () => ({ url: "https://h4-b.example/file.flac" }),
-    fetchFn: h4Fetch,
-    getCachedBlock: null,
-    firstBlockBytes: 40,
-    blockBytes: 40,
-  });
-  // Disable prefetch by using blockIdx === -1 for tail (maxCachedBlocks: 0)
-  const h4Stream = createAlignedHealingStream({
-    firstSegment: { ...h4First, segEnd: 39, upstreamEnd: 39, blockEnd: 39, cacheable: false },
-    start: 0,
-    end: 99,
-    totalSize: 100,
-    trackId: "h4-count",
-    refreshDoc: async () => ({ url: "https://h4-b.example/file.flac" }),
-    fetchFn: h4Fetch,
-    getCachedBlock: null,
-    putCachedBlock: null,
-    firstBlockBytes: 40,
-    blockBytes: 40,
-    maxCachedBlocks: 0,
-  });
-  const h4Out = new Uint8Array(await new Response(h4Stream).arrayBuffer());
-  assert.deepEqual(h4Out, full);
-  assert.equal(isCircuitOpen("pm"), false);
-
-  // M3: Upstream 416 returns status: 416 without marking host bad or incrementing streamFailures
-  resetSourceMetrics();
-  resetBadHosts();
-  const r416 = await openFirstSegment({
-    initialDoc: { url: "https://real416.example/file.flac" },
-    start: 90,
-    end: 99,
-    totalSize: 100,
-    trackId: "m3-416",
-    refreshDoc: async () => ({ url: "https://real416.example/file.flac" }),
-    fetchFn: async () => new Response(null, { status: 416, headers: { "content-range": "bytes */80" } }),
-    getCachedBlock: null,
-    firstBlockBytes: 40,
-    blockBytes: 40,
-  });
-  assert.equal(r416.ok, false);
-  assert.equal(r416.status, 416);
-  assert.equal(r416.totalSize, 80);
-  assert.equal(isBadHost("https://real416.example/file.flac"), false);
-  assert.equal(getBenchmarkSnapshot().find((s) => s.source === "pm").streamFailures, 0);
-
-  // M1: cancel() while awaiting claimedPrefetch aborts its controller cleanly
-  let claimedAborted = false;
-  const m1Fetch = async (_u, opts) => {
-    const m = /bytes=(\d+)-(\d+)/.exec(opts.headers.range);
-    const s = Number(m[1]);
-    if (s === 40) {
-      return new Promise((_res, rej) => {
-        opts.signal?.addEventListener("abort", () => {
-          claimedAborted = true;
-          rej(new Error("aborted"));
-        });
-      });
-    }
-    return new Response(full.subarray(0, 40), {
-      status: 206,
-      headers: { "content-range": "bytes 0-39/100" },
-    });
-  };
-  const m1First = await openFirstSegment({
-    initialDoc: { url: "https://m1.example/file.flac" },
-    start: 0,
-    end: 99,
-    totalSize: 100,
-    trackId: "m1-cancel",
-    refreshDoc: async () => ({ url: "https://m1.example/file.flac" }),
-    fetchFn: m1Fetch,
-    getCachedBlock: null,
-    firstBlockBytes: 40,
-    blockBytes: 40,
-  });
-  const m1Stream = createAlignedHealingStream({
-    firstSegment: m1First,
-    start: 0,
-    end: 99,
-    totalSize: 100,
-    trackId: "m1-cancel",
-    refreshDoc: async () => ({ url: "https://m1.example/file.flac" }),
-    fetchFn: m1Fetch,
-    getCachedBlock: null,
-    putCachedBlock: null,
-    firstBlockBytes: 40,
-    blockBytes: 40,
-  });
-  const m1Rdr = m1Stream.getReader();
-  await m1Rdr.read(); // completes Block 0 and starts prefetch for Block 1
-  const pendingBlock1 = m1Rdr.read().catch(() => {}); // enters await claimedPrefetch.promise
-  await new Promise((r) => setTimeout(r, 15));
-  await m1Rdr.cancel();
-  await pendingBlock1;
-  assert.equal(claimedAborted, true);
-
-  // H2 & strict FLAC-only & mocked FixedLengthStream E2E
   const origFetch = globalThis.fetch;
-  const origFLS = globalThis.FixedLengthStream;
   try {
-    // Build a 2 KiB ID3v2-tagged FLAC (exceeds 1024-byte initial probe -> triggers H2 follow-up Range!)
     const flacCore = buildFlacHeader({ sampleRate: 44100, channels: 2, bitDepth: 16, totalSamples: 44100 * 180 });
     const id3Size = 2048;
     const bigId3Flac = new Uint8Array(10 + id3Size + flacCore.length);
     bigId3Flac.set([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, (id3Size >> 7) & 0x7f, id3Size & 0x7f], 0);
     bigId3Flac.set(flacCore, 10 + id3Size);
-
-    let flsExpected = 0;
-    let flsActual = 0;
-    globalThis.FixedLengthStream = class MockFixedLengthStream extends TransformStream {
-      constructor(expected) {
-        flsExpected = expected;
-        flsActual = 0;
-        super({
-          transform(chunk, ctrl) {
-            flsActual += chunk.byteLength;
-            ctrl.enqueue(chunk);
-          },
-          flush() {
-            if (flsActual !== flsExpected) {
-              throw new Error(`FixedLengthStream mismatch: ${flsActual} !== ${flsExpected}`);
-            }
-          },
-        });
-      }
-    };
 
     globalThis.fetch = async (url, opts) => {
       const u = String(url);
@@ -1259,104 +417,53 @@ test("SSRF redirect guard, ID3v2 follow-up probe, upstream 416, strict FLAC-only
           headers: { "content-type": "audio/flac", "content-range": `bytes ${s}-${e}/${bigId3Flac.length}` },
         });
       }
-      if (u.includes("/stream/pm-alac-only")) {
-        return new Response(
-          JSON.stringify({ url: "https://cdn.example/alac.m4a", format: "m4a", kbps: 900, size: 20_000_000 }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      if (u.includes("/stream/pm-fls-id")) {
-        return new Response(
-          JSON.stringify({ url: "https://cdn.example/fls.flac", format: "flac", size: 100, mimeType: "audio/flac" }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      if (u === "https://cdn.example/fls.flac") {
-        const m = /bytes=(\d+)-(\d+)/.exec(opts?.headers?.range || "bytes=0-99");
-        const s = Number(m[1]);
-        const e = Number(m[2]);
-        return new Response(full.subarray(s, e + 1), {
-          status: 206,
-          headers: { "content-range": `bytes ${s}-${e}/100` },
-        });
-      }
       return new Response(null, { status: 404 });
     };
 
-    // H2 E2E: gd track with 2 KiB ID3v2 tag resolves 200 FLAC!
     const gdId3Id = encodeId({ s: "gd", i: "id3-gd-1" });
     const gdRes = await worker.fetch(new Request(`https://example.workers.dev/stream/${gdId3Id}`));
     assert.equal(gdRes.status, 200);
     const gdJson = await gdRes.json();
     assert.equal(gdJson.codec, "flac");
     assert.equal(gdJson.isLossless, true);
-
-    const pmEnv = { PENCARI_BASE: "https://pm.example/music" };
-
-    // Strict FLAC-only mode rejects non-FLAC ALAC m4a so downloads are guaranteed .flac!
-    const alacId = encodeId({ s: "pm", i: "pm-alac-only" });
-    const strictRes = await worker.fetch(
-      new Request(`https://example.workers.dev/stream/${alacId}?quality=strict`),
-      pmEnv,
-    );
-    assert.equal(strictRes.status, 404);
-
-    // Mocked FixedLengthStream verifies exact byte count through /play/pm!
-    const flsRes = await worker.fetch(
-      new Request("https://example.workers.dev/play/pm/pm-fls-id", { headers: { range: "bytes=20-79" } }),
-      pmEnv,
-    );
-    assert.equal(flsRes.status, 206);
-    const flsOut = new Uint8Array(await flsRes.arrayBuffer());
-    assert.equal(flsExpected, 60);
-    assert.equal(flsActual, 60);
-    assert.deepEqual(flsOut, full.subarray(20, 80));
   } finally {
     globalThis.fetch = origFetch;
-    globalThis.FixedLengthStream = origFLS;
     resetSourceMetrics();
-    resetBadHosts();
   }
 
-  // L3: Self-generated fb IDs never exceed MAX_TRACK_ID_LENGTH (2048) & H4: 4-source chain embeds all 3 alternates
-  const hugeFile = "a".repeat(500) + ".flac";
-  const l3Ranked = rankAndFilterTracks(
+  // Self-generated fb IDs never exceed MAX_TRACK_ID_LENGTH (2048)
+  const longIdRanked = rankAndFilterTracks(
     [
-      { id: encodeId({ s: "ia", i: "item-a-" + "x".repeat(200), f: hugeFile }), title: "Long Song", artist: "Artist", format: "flac", _source: "ia", _tier: 1, _kbps: 900 },
-      { id: encodeId({ s: "mono", i: "m-" + "y".repeat(200) }), title: "Long Song", artist: "Artist", format: "flac", _source: "mono", _tier: 1, _kbps: 900 },
-      { id: encodeId({ s: "pm", i: "p".repeat(240) }), title: "Long Song", artist: "Artist", format: "flac", _source: "pm", _tier: 1, _kbps: 900 },
+      { id: encodeId({ s: "gd", i: "g-" + "x".repeat(240) }), title: "Long Song", artist: "Artist", format: "flac", _source: "gd", _tier: 1, _kbps: 900 },
+      { id: encodeId({ s: "kw", i: "k-" + "y".repeat(240) }), title: "Long Song", artist: "Artist", format: "flac", _source: "kw", _tier: 1, _kbps: 900 },
+      { id: encodeId({ s: "kg", i: "c-" + "z".repeat(240) }), title: "Long Song", artist: "Artist", format: "flac", _source: "kg", _tier: 1, _kbps: 900 },
     ],
     { q: "artist long song", title: "Long Song", artist: "Artist" },
   );
-  for (const tr of l3Ranked) {
+  for (const tr of longIdRanked) {
     assert.ok(tr.id.length <= 2048, `Generated ID exceeded 2048 chars: ${tr.id.length}`);
   }
 
-  // All 5 sources (gd + 4 fallbacks: kw, ia, mono, pm) fit in fb chain
-  const fiveSrc = rankAndFilterTracks(
+  // All 3 direct-CDN sources (gd + kw + kg) link into fb chain
+  const threeSrc = rankAndFilterTracks(
     [
       { id: encodeId({ s: "gd", i: "g1" }), title: "Symphony No 5", artist: "Beethoven, Orchestra", duration: 338, format: "flac", _source: "gd", _tier: 1, _kbps: 946 },
       { id: encodeId({ s: "kw", i: "k1", d: 338 }), title: "Symphony No 5", artist: "Beethoven", duration: 338, format: "flac", _source: "kw", _tier: 2, _kbps: 950 },
-      { id: encodeId({ s: "ia", i: "ia1", f: "s5.flac", d: 338 }), title: "Symphony No 5", artist: "Beethoven", duration: 338, format: "flac", _source: "ia", _tier: 2, _kbps: 900 },
-      { id: encodeId({ s: "mono", i: "m1", d: 338 }), title: "Symphony No 5", artist: "Beethoven", duration: 338, format: "flac", _source: "mono", _tier: 2, _kbps: 950 },
-      { id: encodeId({ s: "pm", i: "p1", d: 338 }), title: "Symphony No 5", artist: "Beethoven", duration: 338, format: "flac", _source: "pm", _tier: 1, _kbps: 950 },
+      { id: encodeId({ s: "kg", i: "c1", d: 338 }), title: "Symphony No 5", artist: "Beethoven", duration: 338, format: "flac", _source: "kg", _tier: 2, _kbps: 950 },
     ],
     { q: "beethoven symphony no 5", title: "Symphony No 5", artist: "Beethoven" },
   );
-  // Featured artist ties exact artist so top-ranked gd wins #1 with all 4 fallbacks!
-  assert.equal(decodeId(fiveSrc[0].id).s, "gd");
-  assert.deepEqual(decodeId(fiveSrc[0].id).fb.map((f) => f.s), ["kw", "ia", "mono", "pm"]);
+  assert.equal(decodeId(threeSrc[0].id).s, "gd");
+  assert.deepEqual(decodeId(threeSrc[0].id).fb.map((f) => f.s), ["kw", "kg"]);
 });
 
-test("best-playable retention, strict FLAC-in-MP4 rejection, half-open decay, HTML 206 reject, and matching", async () => {
+test("best-playable retention, strict FLAC-in-MP4 rejection, half-open decay, duration guard, and matching", async () => {
   resetSourceMetrics();
-  resetBadHosts();
 
-  // H3: Expired circuit decays streamFailures -> 1 so 1 subsequent search failure does NOT immediately re-open!
   recordSourceLatency("gd", 5000, false, 503, null, "stream");
   recordSourceLatency("gd", 5000, false, 503, null, "stream");
   assert.equal(isCircuitOpen("gd"), true);
-  assert.equal(isCircuitOpen("gd", Date.now() + 65_000), false); // cooldown expired -> half-open decay
+  assert.equal(isCircuitOpen("gd", Date.now() + 65_000), false);
   recordSourceLatency("gd", 2000, false, 0, null, "search");
   assert.equal(isCircuitOpen("gd"), false);
   resetSourceMetrics();
@@ -1366,104 +473,50 @@ test("best-playable retention, strict FLAC-in-MP4 rejection, half-open decay, HT
     const flacInMp4 = new TextEncoder().encode("....ftypM4A ....moov....fLaC....");
     globalThis.fetch = async (url) => {
       const u = String(url);
-      // Primary pm has 320k MP3; fallback mono is 404 -> H1 must retain playable pm 320k MP3 (NOT 404!)
-      if (u.includes("/stream/pm-hq-keep")) {
+      if (u.includes("yy.kxwa.top/lx/api/?source=wy&songmid=gd-hq-keep")) {
         return new Response(
-          JSON.stringify({ url: "https://cdn.example/hq.mp3", format: "mp3", kbps: 320, size: 8_000_000 }),
+          JSON.stringify({ code: 200, url: "https://cdn.example/hq.mp3", br: 320 }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
-      if (u.includes("/stream/pm-xflac")) {
+      if (u.includes("yy.kxwa.top/lx/api/?source=kw&songmid=kw-flac-mp4")) {
         return new Response(
-          JSON.stringify({ url: "https://cdn.example/t.flac", format: "flac", mimeType: "audio/x-flac", kbps: 950, size: 20_000_000 }),
+          JSON.stringify({ code: 200, url: "https://cdn.kuwo.cn/flac-in-mp4.flac", br: 980 }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
-      if (u.includes("tracks.monochrome.st/track/mono-404")) {
-        return new Response(null, { status: 404 });
-      }
-      if (u.includes("tracks.monochrome.st/track/mono-flac-mp4")) {
+      if (u === "https://cdn.kuwo.cn/flac-in-mp4.flac") {
         return new Response(flacInMp4, {
           status: 206,
           headers: { "content-type": "audio/mp4", "content-range": "bytes 0-31/20000000" },
         });
       }
-      // M5: HTML 206 on reportedSize > 0 must be rejected!
-      if (u.includes("/stream/pm-html206")) {
-        return new Response(
-          JSON.stringify({ url: "https://cdn.example/html206.flac", format: "flac", size: 100 }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      if (u === "https://cdn.example/html206.flac") {
-        return new Response("<html>blocked</html>", {
-          status: 206,
-          headers: { "content-type": "text/html", "content-range": "bytes 0-19/100" },
-        });
-      }
       return new Response(null, { status: 404 });
     };
 
-    const pmEnv = { PENCARI_BASE: "https://pm.example/music", MONO_BASE: "https://tracks.monochrome.st" };
-
-    // H1: Primary HQ retained when fallback fails (returns 200 MP3 instead of 404!)
-    const keepId = encodeId({ s: "pm", i: "pm-hq-keep", fb: [{ s: "mono", i: "mono-404" }] });
-    const keepRes = await worker.fetch(new Request(`https://example.workers.dev/stream/${keepId}`), pmEnv);
+    // Primary HQ retained when fallback fails (returns 200 MP3 instead of 404)
+    const keepId = encodeId({ s: "gd", i: "gd-hq-keep", fb: [{ s: "kw", i: "kw-404" }] });
+    const keepRes = await worker.fetch(new Request(`https://example.workers.dev/stream/${keepId}`));
     assert.equal(keepRes.status, 200);
     const keepJson = await keepRes.json();
     assert.equal(keepJson.codec, "mp3");
     assert.equal(keepJson.bitrate, 320);
 
     // FLAC-in-MP4 rejected in quality=strict (requires container === "flac"), accepted in lossless
-    const mp4FlacId = encodeId({ s: "mono", i: "mono-flac-mp4", d: 200 });
+    const mp4FlacId = encodeId({ s: "kw", i: "kw-flac-mp4", d: 200 });
     assert.equal(
-      (await worker.fetch(new Request(`https://example.workers.dev/stream/${mp4FlacId}?quality=strict`), pmEnv)).status,
+      (await worker.fetch(new Request(`https://example.workers.dev/stream/${mp4FlacId}?quality=strict`))).status,
       404,
     );
     assert.equal(
-      (await worker.fetch(new Request(`https://example.workers.dev/stream/${mp4FlacId}?quality=lossless`), pmEnv)).status,
+      (await worker.fetch(new Request(`https://example.workers.dev/stream/${mp4FlacId}?quality=lossless`))).status,
       200,
     );
-
-    // audio/x-flac normalized to audio/flac
-    const xflacId = encodeId({ s: "pm", i: "pm-xflac" });
-    const xflacRes = await worker.fetch(new Request(`https://example.workers.dev/stream/${xflacId}`), pmEnv);
-    assert.equal((await xflacRes.json()).mimeType, "audio/flac");
-
-    // M5: HTML 206 on reportedSize > 0 rejected (503, not 206 HTML!)
-    const html206Res = await worker.fetch(
-      new Request("https://example.workers.dev/play/pm/pm-html206", { headers: { range: "bytes=0-19" } }),
-      pmEnv,
-    );
-    assert.equal(html206Res.status, 503);
-
-    // Env override check: MONO_BASE routes /stream/{mono} to configured mirror
-    const customFlac = buildFlacHeader({ sampleRate: 44100, channels: 2, bitDepth: 16, totalSamples: 44100 * 180 });
-    const seenUrls = [];
-    const prevFetch = globalThis.fetch;
-    globalThis.fetch = async (url) => {
-      seenUrls.push(String(url));
-      return new Response(customFlac, {
-        status: 206,
-        headers: { "content-type": "audio/flac", "content-range": "bytes 0-25/20000000" },
-      });
-    };
-    const customMonoId = encodeId({ s: "mono", i: "env-override-1", d: 180 });
-    const customMonoRes = await worker.fetch(
-      new Request(`https://example.workers.dev/stream/${customMonoId}`),
-      { MONO_BASE: "https://custom-mono.example/" },
-    );
-    globalThis.fetch = prevFetch;
-    assert.equal(customMonoRes.status, 200);
-    assert.equal((await customMonoRes.json()).url, "https://custom-mono.example/track/env-override-1");
-    assert.equal(seenUrls[0], "https://custom-mono.example/track/env-override-1");
   } finally {
     globalThis.fetch = origFetch;
     resetSourceMetrics();
-    resetBadHosts();
   }
 
-  // BitChord TrackMatcher.withinSeconds compatibility & query noise cleaning
   assert.equal(
     cleanSearchQuery("Demo Artist - Sample Track (feat. Guest) [NCS Release]"),
     "Demo Artist Sample Track",
@@ -1472,19 +525,17 @@ test("best-playable retention, strict FLAC-in-MP4 rejection, half-open decay, HT
     cleanSearchQuery("Example Band - Starlight Theme (Official Video)"),
     "Example Band Starlight Theme",
   );
-  // Track WITH duration must outrank a duration-less track in the same relBand (so BitChord withinSeconds passes!)
   const durPref = rankAndFilterTracks(
     [
       { id: encodeId({ s: "gd", i: "g-nodur" }), title: "Starlight Theme", artist: "Example Band", format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
-      { id: encodeId({ s: "mono", i: "m-dur", d: 268 }), title: "Starlight Theme (Different Cut)", artist: "Example Band", duration: 268, format: "flac", _source: "mono", _tier: 3, _kbps: 950 },
+      { id: encodeId({ s: "kw", i: "k-dur", d: 268 }), title: "Starlight Theme (Different Cut)", artist: "Example Band", duration: 268, format: "flac", _source: "kw", _tier: 2, _kbps: 950 },
     ],
     { q: "example band starlight theme", title: "Starlight Theme", artist: "Example Band" },
   );
-  // Same song: gd inherits duration=268 from mono so top-ranked gd stays #1 WITH duration!
   const durInherit = rankAndFilterTracks(
     [
       { id: encodeId({ s: "gd", i: "g-inherit" }), title: "Starlight Theme", artist: "Example Band", format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
-      { id: encodeId({ s: "mono", i: "m-src", d: 268 }), title: "Starlight Theme", artist: "Example Band", duration: 268, format: "flac", _source: "mono", _tier: 3, _kbps: 950 },
+      { id: encodeId({ s: "kw", i: "k-src", d: 268 }), title: "Starlight Theme", artist: "Example Band", duration: 268, format: "flac", _source: "kw", _tier: 2, _kbps: 950 },
     ],
     { q: "example band starlight theme", title: "Starlight Theme", artist: "Example Band" },
   );
@@ -1493,7 +544,6 @@ test("best-playable retention, strict FLAC-in-MP4 rejection, half-open decay, HT
   assert.equal(durInherit[1].duration, 268);
   assert.ok(durPref.length === 2);
 
-  // Dotted initialisms ("A.B.C.d.", "X.Y.Z.") preserved in relevanceScore & 2s dedupe + sibling fb
   const dottedScore = relevanceScore(
     { title: "Signal Pulse", artist: "A.B.C.d." },
     "",
@@ -1512,53 +562,65 @@ test("best-playable retention, strict FLAC-in-MP4 rejection, half-open decay, HT
     100,
   );
 
-  // 2s duration buckets keep distinct cuts separate AND embed sibling fallback!
+  // 2s duration buckets keep distinct cuts separate and embed sibling fallback
   const siblingRanked = rankAndFilterTracks(
     [
-      { id: encodeId({ s: "pm", i: "dead-213", d: 213 }), title: "Signal Pulse", artist: "A.B.C.d.", duration: 213, format: "flac", _source: "pm", _tier: 1, _kbps: 950 },
-      { id: encodeId({ s: "pm", i: "live-212", d: 212 }), title: "Signal Pulse", artist: "A.B.C.d.", duration: 212, format: "flac", _source: "pm", _tier: 1, _kbps: 980 },
-      { id: encodeId({ s: "mono", i: "m-214", d: 214 }), title: "Signal Pulse", artist: "A.B.C.d.", duration: 214, format: "flac", _source: "mono", _tier: 3, _kbps: 0 },
+      { id: encodeId({ s: "kg", i: "dead-213", d: 213 }), title: "Signal Pulse", artist: "A.B.C.d.", duration: 213, format: "flac", _source: "kg", _tier: 2, _kbps: 950 },
+      { id: encodeId({ s: "kg", i: "live-212", d: 212 }), title: "Signal Pulse", artist: "A.B.C.d.", duration: 212, format: "flac", _source: "kg", _tier: 2, _kbps: 980 },
+      { id: encodeId({ s: "kw", i: "k-214", d: 214 }), title: "Signal Pulse", artist: "A.B.C.d.", duration: 214, format: "flac", _source: "kw", _tier: 2, _kbps: 950 },
     ],
     { q: "Signal Pulse A.B.C.d.", title: "Signal Pulse", artist: "A.B.C.d." },
   );
   assert.equal(siblingRanked.length, 3);
-  assert.equal(decodeId(siblingRanked[0].id).s, "mono");
+  assert.equal(decodeId(siblingRanked[0].id).s, "kw");
   assert.deepEqual(
     decodeId(siblingRanked[0].id).fb.map((f) => `${f.s}:${f.i}`),
-    ["pm:dead-213", "pm:live-212"],
+    ["kg:dead-213", "kg:live-212"],
   );
 
-  // Two distinct cuts 6s apart (195s soundtrack vs 189s album) must NEVER cross-failover!
+  // Two distinct cuts 6s apart (195s soundtrack vs 189s album) must NEVER cross-failover
   const cutRanked = rankAndFilterTracks(
     [
-      { id: encodeId({ s: "mono", i: "m-189", d: 189 }), title: "Overture Theme", artist: "Demo Quartet", duration: 189, format: "flac", _source: "mono", _tier: 3, _kbps: 0 },
-      { id: encodeId({ s: "mono", i: "m-195", d: 195 }), title: "Overture Theme", artist: "Demo Quartet", duration: 195, format: "flac", _source: "mono", _tier: 3, _kbps: 0 },
+      { id: encodeId({ s: "kw", i: "k-189", d: 189 }), title: "Overture Theme", artist: "Demo Quartet", duration: 189, format: "flac", _source: "kw", _tier: 2, _kbps: 950 },
+      { id: encodeId({ s: "kw", i: "k-195", d: 195 }), title: "Overture Theme", artist: "Demo Quartet", duration: 195, format: "flac", _source: "kw", _tier: 2, _kbps: 950 },
       { id: encodeId({ s: "gd", i: "g-189", d: 189 }), title: "Overture Theme", artist: "Demo Quartet", duration: 189, format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
       { id: encodeId({ s: "gd", i: "g-195", d: 195 }), title: "Overture Theme", artist: "Demo Quartet", duration: 195, format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
-      { id: encodeId({ s: "pm", i: "p-189", d: 189 }), title: "Overture Theme", artist: "Demo Quartet", duration: 189, format: "flac", _source: "pm", _tier: 1, _kbps: 950 },
-      { id: encodeId({ s: "pm", i: "p-195", d: 195 }), title: "Overture Theme", artist: "Demo Quartet", duration: 195, format: "flac", _source: "pm", _tier: 1, _kbps: 950 },
+      { id: encodeId({ s: "kg", i: "c-189", d: 189 }), title: "Overture Theme", artist: "Demo Quartet", duration: 189, format: "flac", _source: "kg", _tier: 2, _kbps: 950 },
+      { id: encodeId({ s: "kg", i: "c-195", d: 195 }), title: "Overture Theme", artist: "Demo Quartet", duration: 195, format: "flac", _source: "kg", _tier: 2, _kbps: 950 },
     ],
     { q: "overture theme demo quartet", title: "Overture Theme", artist: "Demo Quartet" },
   );
-  const cut195 = cutRanked.find((t) => decodeId(t.id).i === "m-195");
-  const cut189 = cutRanked.find((t) => decodeId(t.id).i === "m-189");
-  assert.deepEqual(decodeId(cut195.id).fb.map((f) => `${f.s}:${f.i}`), ["gd:g-195", "pm:p-195"]);
-  assert.deepEqual(decodeId(cut189.id).fb.map((f) => `${f.s}:${f.i}`), ["gd:g-189", "pm:p-189"]);
+  const cut195 = cutRanked.find((t) => decodeId(t.id).i === "k-195");
+  const cut189 = cutRanked.find((t) => decodeId(t.id).i === "k-189");
+  assert.deepEqual(decodeId(cut195.id).fb.map((f) => `${f.s}:${f.i}`), ["gd:g-195", "kg:c-195"]);
+  assert.deepEqual(decodeId(cut189.id).fb.map((f) => `${f.s}:${f.i}`), ["gd:g-189", "kg:c-189"]);
 
-  // Probed FLAC whose real STREAMINFO duration differs >5s from advertised parsed.d is rejected in /stream!
+  // Probed FLAC whose real STREAMINFO duration differs >5s from advertised parsed.d is rejected in /stream
   const origFetch2 = globalThis.fetch;
   try {
     const flac30s = buildFlacHeader({ sampleRate: 44100, channels: 2, bitDepth: 16, totalSamples: 44100 * 30 });
     const flac195s = buildFlacHeader({ sampleRate: 44100, channels: 2, bitDepth: 16, totalSamples: 44100 * 195 });
     globalThis.fetch = async (url) => {
       const u = String(url);
-      if (u.includes("tracks.monochrome.st/track/m-preview")) {
+      if (u.includes("yy.kxwa.top/lx/api/?source=kw&songmid=k-preview")) {
+        return new Response(
+          JSON.stringify({ code: 200, url: "https://cdn.kuwo.cn/k-preview.flac" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("yy.kxwa.top/lx/api/?source=kw&songmid=k-full195")) {
+        return new Response(
+          JSON.stringify({ code: 200, url: "https://cdn.kuwo.cn/k-full195.flac" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u === "https://cdn.kuwo.cn/k-preview.flac") {
         return new Response(flac30s, {
           status: 206,
           headers: { "content-type": "audio/flac", "content-range": "bytes 0-25/3500000" },
         });
       }
-      if (u.includes("tracks.monochrome.st/track/m-full195")) {
+      if (u === "https://cdn.kuwo.cn/k-full195.flac") {
         return new Response(flac195s, {
           status: 206,
           headers: { "content-type": "audio/flac", "content-range": "bytes 0-25/25000000" },
@@ -1567,45 +629,41 @@ test("best-playable retention, strict FLAC-in-MP4 rejection, half-open decay, HT
       return new Response(null, { status: 404 });
     };
     const mismatchId = encodeId({
-      s: "mono",
-      i: "m-preview",
+      s: "kw",
+      i: "k-preview",
       d: 195,
-      fb: [{ s: "mono", i: "m-full195", d: 195 }],
+      fb: [{ s: "kw", i: "k-full195", d: 195 }],
     });
-    const monoEnv = { MONO_BASE: "https://tracks.monochrome.st" };
-    const resMismatch = await worker.fetch(new Request(`https://example.workers.dev/stream/${mismatchId}`), monoEnv);
+    const resMismatch = await worker.fetch(new Request(`https://example.workers.dev/stream/${mismatchId}`));
     assert.equal(resMismatch.status, 200);
-    assert.equal((await resMismatch.json()).url, "https://tracks.monochrome.st/track/m-full195");
+    assert.equal((await resMismatch.json()).url, "https://cdn.kuwo.cn/k-full195.flac");
 
     // 429 rate-limit opens shorter 20s circuit (recovers by +25s) and search bypasses open circuits on 0 hits
     resetSourceMetrics();
-    recordSourceLatency("mono", 300, false, 429, null, "stream");
-    recordSourceLatency("mono", 300, false, 429, null, "stream");
-    assert.equal(isCircuitOpen("mono"), true);
-    assert.equal(isCircuitOpen("mono", Date.now() + 25_000), false);
+    recordSourceLatency("kw", 300, false, 429, null, "stream");
+    recordSourceLatency("kw", 300, false, 429, null, "stream");
+    assert.equal(isCircuitOpen("kw"), true);
+    assert.equal(isCircuitOpen("kw", Date.now() + 25_000), false);
 
-    // Total circuit blackout bypass: when mono/gd circuits are open, /search retries them instead of returning []
     resetSourceMetrics();
-    recordSourceLatency("mono", 300, false, 429, null, "stream");
-    recordSourceLatency("mono", 300, false, 429, null, "stream");
+    recordSourceLatency("kw", 300, false, 429, null, "stream");
+    recordSourceLatency("kw", 300, false, 429, null, "stream");
     recordSourceLatency("gd", 500, false, 520, null, "stream");
     recordSourceLatency("gd", 500, false, 520, null, "stream");
+    recordSourceLatency("kg", 500, false, 520, null, "stream");
+    recordSourceLatency("kg", 500, false, 520, null, "stream");
     globalThis.fetch = async (url) => {
       const u = String(url);
-      if (u.includes("tracks.monochrome.st/search/tracks")) {
+      if (u.includes("search.kuwo.cn/r.s")) {
         return new Response(
-          JSON.stringify({ tracks: [{ id: "m-bypass", title: "Prelude in C", artist: "B.A.C.H.", duration: 204 }] }),
-          { status: 200, headers: { "content-type": "application/json" } },
+          "{'abslist':[{'DC_TARGETID':'kw-bypass','SONGNAME':'Prelude in C','ARTIST':'B.A.C.H.','ALBUM':'Prelude','DURATION':'204','FORMATS':'ALFLAC','MINFO':'format:flac,size:22.0Mb'}]}",
+          { status: 200, headers: { "content-type": "text/plain" } },
         );
       }
-      return new Response(JSON.stringify({ response: { docs: [] } }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
+      return new Response(null, { status: 404 });
     };
     const bypassRes = await worker.fetch(
       new Request("https://example.workers.dev/search?q=prelude+in+c+b.a.c.h.&title=Prelude+in+C&artist=B.A.C.H."),
-      monoEnv,
     );
     assert.equal(bypassRes.status, 200);
     const bypassJson = await bypassRes.json();
@@ -1864,54 +922,47 @@ test("concatenated Artist-Title uploads rank below canonical multi-source tracks
   resetSourceMetrics();
   const ranked = rankAndFilterTracks(
     [
-      // Single-source concatenated uploads that previously hijacked slot [0] on single-string q searches.
       { id: encodeId({ s: "kw", i: "kw-concat", d: 195 }), title: "Demo Trio - Overture Theme", artist: "Demo Trio", duration: 195, format: "flac", _source: "kw", _tier: 2, _kbps: 950 },
-      { id: encodeId({ s: "pm", i: "pm-concat", d: 195 }), title: "Demo Trio Overture Theme", artist: "Demo Trio", duration: 195, format: "flac", _source: "pm", _tier: 1, _kbps: 950 },
-      { id: encodeId({ s: "pm", i: "pm-mirror", d: 195 }), title: "Demo Trio Overture Theme", artist: "Demo Trio Overture Theme", duration: 195, format: "flac", _source: "pm", _tier: 1, _kbps: 950 },
+      { id: encodeId({ s: "kg", i: "kg-concat", d: 195 }), title: "Demo Trio Overture Theme", artist: "Demo Trio", duration: 195, format: "flac", _source: "kg", _tier: 2, _kbps: 950 },
+      { id: encodeId({ s: "kg", i: "kg-mirror", d: 195 }), title: "Demo Trio Overture Theme", artist: "Demo Trio Overture Theme", duration: 195, format: "flac", _source: "kg", _tier: 2, _kbps: 950 },
       { id: encodeId({ s: "kw", i: "kw-comp", d: 195 }), title: "Demo Trio - Overture Theme", artist: "Various Artists", duration: 195, format: "flac", _source: "kw", _tier: 2, _kbps: 950 },
-      // Single-source outlier cut on gd (120s) inserted BEFORE the real 195s studio track.
       { id: encodeId({ s: "gd", i: "gd-cover-120", d: 120 }), title: "Overture Theme", artist: "Demo Trio", duration: 120, format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
-      // Canonical studio entries across 3 sources (195s).
       { id: encodeId({ s: "gd", i: "gd-canon-195", d: 195 }), title: "Overture Theme", artist: "Demo Trio, Soloist", duration: 195, format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
-      { id: encodeId({ s: "mono", i: "mono-canon-195", d: 195 }), title: "Overture Theme", artist: "Demo Trio, Soloist", duration: 195, format: "flac", _source: "mono", _tier: 3, _kbps: 950 },
+      { id: encodeId({ s: "kg", i: "kg-canon-195", d: 195 }), title: "Overture Theme", artist: "Demo Trio, Soloist", duration: 195, format: "flac", _source: "kg", _tier: 2, _kbps: 950 },
       { id: encodeId({ s: "kw", i: "kw-canon-195", d: 195 }), title: "Overture Theme", artist: "Demo Trio, Soloist", duration: 195, format: "flac", _source: "kw", _tier: 2, _kbps: 950 },
     ],
     { q: "Demo Trio Overture Theme" },
   );
 
-  // Canonical 195s gd entry with cross-source fb wins [0], ahead of the 120s outlier and all concatenated uploads.
   assert.equal(decodeId(ranked[0].id).i, "gd-canon-195");
   assert.deepEqual(
     decodeId(ranked[0].id).fb.map((f) => f.s),
-    ["kw", "mono"],
+    ["kw", "kg"],
   );
   const topFourIds = ranked.slice(0, 4).map((t) => decodeId(t.id).i);
-  assert.deepEqual(topFourIds, ["gd-canon-195", "gd-cover-120", "kw-canon-195", "mono-canon-195"]);
-  const concatIds = new Set(["kw-concat", "pm-concat", "pm-mirror", "kw-comp"]);
+  assert.deepEqual(topFourIds, ["gd-canon-195", "gd-cover-120", "kw-canon-195", "kg-canon-195"]);
+  const concatIds = new Set(["kw-concat", "kg-concat", "kg-mirror", "kw-comp"]);
   for (const row of ranked.slice(0, 4)) {
     assert.equal(concatIds.has(decodeId(row.id).i), false);
   }
 
-  // Legitimate titles sharing a word with the artist name or self-titled edition suffixes must NOT be penalized.
   assert.equal(relevanceScore({ title: "Crimson Crown", artist: "Crown" }, "", "", "Crown Crimson Crown"), 90);
   assert.equal(relevanceScore({ title: "Crimson Crown", artist: "Crown" }, "", "", "Crimson Crown"), 90);
   assert.equal(relevanceScore({ title: "Crown of Dawn", artist: "Crown" }, "", "", "Crown of Dawn"), 90);
   assert.equal(relevanceScore({ title: "Demo Quartet - Remastered", artist: "Demo Quartet" }, "", "", "Demo Quartet"), 90);
   assert.equal(relevanceScore({ title: "Demo Quartet - Live", artist: "Demo Quartet" }, "", "", "Demo Quartet Live"), 90);
 
-  // Duration-less track from another source must NOT falsely corroborate a first-seen 120s outlier cut over 195s studio!
   const outlierDurTest = rankAndFilterTracks(
     [
       { id: encodeId({ s: "gd", i: "gd-outlier-120", d: 120 }), title: "Sonata Four", artist: "Demo Ensemble", duration: 120, format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
-      { id: encodeId({ s: "pm", i: "pm-nodur" }), title: "Sonata Four", artist: "Demo Ensemble", format: "flac", _source: "pm", _tier: 1, _kbps: 950 },
+      { id: encodeId({ s: "kw", i: "kw-nodur" }), title: "Sonata Four", artist: "Demo Ensemble", format: "flac", _source: "kw", _tier: 2, _kbps: 950 },
       { id: encodeId({ s: "gd", i: "gd-real-195", d: 195 }), title: "Sonata Four", artist: "Demo Ensemble", duration: 195, format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
-      { id: encodeId({ s: "mono", i: "mono-real-195", d: 195 }), title: "Sonata Four", artist: "Demo Ensemble", duration: 195, format: "flac", _source: "mono", _tier: 3, _kbps: 950 },
+      { id: encodeId({ s: "kg", i: "kg-real-195", d: 195 }), title: "Sonata Four", artist: "Demo Ensemble", duration: 195, format: "flac", _source: "kg", _tier: 2, _kbps: 950 },
     ],
     { q: "Demo Ensemble Sonata Four" },
   );
   assert.equal(decodeId(outlierDurTest[0].id).i, "gd-real-195");
 
-  // Multi-artist compilation upload ("Demo Trio, Soloist - Overture Theme" by "Various Artists") ranks below canonical!
   const multiArtistComp = rankAndFilterTracks(
     [
       { id: encodeId({ s: "kw", i: "kw-multi-comp", d: 195 }), title: "Demo Trio, Soloist - Overture Theme", artist: "Various Artists", duration: 195, format: "flac", _source: "kw", _tier: 2, _kbps: 950 },
@@ -1921,12 +972,11 @@ test("concatenated Artist-Title uploads rank below canonical multi-source tracks
   );
   assert.equal(decodeId(multiArtistComp[0].id).i, "gd-multi-canon");
 
-  // Multi-source self-titled track ("Silver Dawn" by "Silver Dawn") is protected even if ("Dawn" by "Silver") exists.
   const selfTitledProtected = rankAndFilterTracks(
     [
       { id: encodeId({ s: "gd", i: "obscure-dawn", d: 180 }), title: "Dawn", artist: "Silver", duration: 180, format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
       { id: encodeId({ s: "gd", i: "gd-self-titled", d: 240 }), title: "Silver Dawn", artist: "Silver Dawn", duration: 240, format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
-      { id: encodeId({ s: "mono", i: "mono-self-titled", d: 240 }), title: "Silver Dawn", artist: "Silver Dawn", duration: 240, format: "flac", _source: "mono", _tier: 3, _kbps: 950 },
+      { id: encodeId({ s: "kg", i: "kg-self-titled", d: 240 }), title: "Silver Dawn", artist: "Silver Dawn", duration: 240, format: "flac", _source: "kg", _tier: 2, _kbps: 950 },
     ],
     { q: "Silver Dawn" },
   );
@@ -2375,17 +1425,9 @@ test("cross-script hardening: Kuwo take preservation, Deezer JA+EN ISRC/B-side g
       assert.equal(instAlbumTrack.title, "ウェーブソング");
     }
 
-    // 5. Direct-CDN (gd/kw) gap on pm-only Latin hit still triggers cross-script bridge and promotes gd above pm!
+    // 5. Cover-subtitle hit on gd still triggers cross-script bridge and promotes canonical CJK gd hit!
     globalThis.fetch = async (url, opts = {}) => {
       const u = String(url);
-      if (u.includes("pm.example/search")) {
-        return new Response(
-          JSON.stringify({
-            tracks: [{ id: "pm-1", title: "Crimson Lotus", artist: "Demo Vocalist", duration: 238, format: "flac", size: 29_000_000 }],
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
       if (u.includes("api.deezer.com/search")) {
         const lang = String(opts.headers?.["accept-language"] || "");
         const title = lang.startsWith("ja") ? "紅蓮デモ" : "Crimson Lotus";
@@ -2413,7 +1455,6 @@ test("cross-script hardening: Kuwo take preservation, Deezer JA+EN ISRC/B-side g
             code: 200,
             result: {
               songCount: 1,
-              // Unrelated cover crediting original vocalist inside parentheses (rel=70) must still trigger CJK bridge!
               songs: [
                 {
                   id: 920299,
@@ -2430,14 +1471,13 @@ test("cross-script hardening: Kuwo take preservation, Deezer JA+EN ISRC/B-side g
       }
       return new Response(null, { status: 404 });
     };
-    const pmGapRes = await worker.fetch(
+    const coverBridgeRes = await worker.fetch(
       new Request(`https://example.workers.dev/search?quality=lossless&q=${encodeURIComponent("crimson lotus demo vocalist")}`),
-      { PENCARI_BASE: "https://pm.example" },
     );
-    assert.equal(pmGapRes.status, 200);
-    const pmGapBody = await pmGapRes.json();
-    assert.equal(decodeId(pmGapBody.tracks[0].id).s, "gd");
-    assert.equal(pmGapBody.tracks[0].title, "紅蓮デモ - Crimson Lotus");
+    assert.equal(coverBridgeRes.status, 200);
+    const coverBridgeBody = await coverBridgeRes.json();
+    assert.equal(decodeId(coverBridgeBody.tracks[0].id).s, "gd");
+    assert.equal(coverBridgeBody.tracks[0].title, "紅蓮デモ - Crimson Lotus");
 
     // 6. Wave 2 all-fail must NOT clobber Wave 1 or poison search cache; Wave 1 empty + failed bridge must NOT set emptyCacheKey!
     let emptyAttempt = 0;
@@ -2712,12 +1752,10 @@ test("katakana safe words, Kuwo promo boundaries, bridge artist guards, and Deez
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
-      if (u.includes("tracks.monochrome.st/search/tracks")) {
+      if (u.includes("search.kuwo.cn/r.s")) {
         return new Response(
-          JSON.stringify({
-            tracks: [{ id: "mono-201", title: "Silver Sky", artist: "Demo Band", duration: 210 }],
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
+          "{'abslist':[{'DC_TARGETID':'kw-201','SONGNAME':'Silver Sky','ARTIST':'Demo Band','ALBUM':'Silver','DURATION':'210','FORMATS':'ALFLAC','MINFO':'format:flac,size:24.0Mb'}]}",
+          { status: 200, headers: { "content-type": "text/plain" } },
         );
       }
       if (u.includes("music.163.com/api/cloudsearch/pc")) {
@@ -2739,11 +1777,10 @@ test("katakana safe words, Kuwo promo boundaries, bridge artist guards, and Deez
     };
     const noHijackRes = await worker.fetch(
       new Request(`https://example.workers.dev/search?quality=lossless&q=${encodeURIComponent("silver sky demo band")}`),
-      { MONO_BASE: "https://tracks.monochrome.st" },
     );
     const noHijackBody = await noHijackRes.json();
     assert.equal(noHijackBody.tracks[0].title, "Silver Sky");
-    assert.equal(decodeId(noHijackBody.tracks[0].id).s, "mono");
+    assert.equal(decodeId(noHijackBody.tracks[0].id).s, "kw");
 
     // Deezer HTTP 200 quota error + iTunes 403 must NOT cache degraded Wave 1 result; immediate retry bridges cleanly.
     let quotaTry = 0;
@@ -3078,7 +2115,7 @@ test("katakana safe words, Kuwo promo boundaries, bridge artist guards, and Deez
     );
     assert.equal((await albumInstOnlyRes.json()).tracks[0].title, "Album Inst (Cover)");
 
-    // Fast gd noise row (rel=0) must NOT cut off valid slower mono hits or poison L1 emptyCacheKey!
+    // Fast gd noise row (rel=0) must NOT cut off valid slower kg hits or poison L1 emptyCacheKey
     resetSourceMetrics();
     globalThis.fetch = async (url) => {
       const u = String(url);
@@ -3094,10 +2131,23 @@ test("katakana safe words, Kuwo promo boundaries, bridge artist guards, and Deez
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
-      if (u.includes("tracks.monochrome.st/search/tracks")) {
+      if (u.includes("mobiles.kugou.com/api/v3/search/song")) {
         return new Response(
           JSON.stringify({
-            tracks: [{ id: "mono-993", title: "星光ノクターン", artist: "Demo Solo", duration: 212 }],
+            status: 1,
+            data: {
+              info: [
+                {
+                  hash: "aa99330011223344556677889900aabb",
+                  sqhash: "bb99330011223344556677889900aabb",
+                  sqfilesize: 25_000_000,
+                  duration: 212,
+                  songname: "星光ノクターン",
+                  singername: "Demo Solo",
+                  album_name: "星光",
+                },
+              ],
+            },
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
@@ -3106,33 +2156,25 @@ test("katakana safe words, Kuwo promo boundaries, bridge artist guards, and Deez
     };
     const noiseGdRes = await worker.fetch(
       new Request(`https://example.workers.dev/search?quality=lossless&q=${encodeURIComponent("星光ノクターン")}`),
-      { MONO_BASE: "https://tracks.monochrome.st" },
     );
     const noiseGdBody = await noiseGdRes.json();
     assert.equal(noiseGdBody.tracks[0].title, "星光ノクターン");
-    assert.equal(decodeId(noiseGdBody.tracks[0].id).s, "mono");
+    assert.equal(decodeId(noiseGdBody.tracks[0].id).s, "kg");
 
-    // Redundant slow-proxy pm rows stay embedded in gd/kw fb chains (after direct CDNs even with 1s rounding diff),
-    // and are omitted as duplicate top-level /search rows when direct gd/kw already cover the same cut.
+    // 1s duration rounding diff preserves speed-first source order in fb chains (gd ahead of kg in kw's fb)
     resetSourceMetrics();
-    const pmDeduped = rankAndFilterTracks(
+    const speedOrderRanked = rankAndFilterTracks(
       [
         { id: encodeId({ s: "gd", i: "gd-225", d: 225 }), title: "Nocturne Echo", artist: "Demo Synth", duration: 225, format: "flac", audioQuality: "LOSSLESS", _source: "gd", _tier: 2, _kbps: 1700 },
         { id: encodeId({ s: "kw", i: "kw-226", d: 226 }), title: "Nocturne Echo", artist: "Demo Synth", duration: 226, format: "flac", audioQuality: "LOSSLESS", _source: "kw", _tier: 2, _kbps: 1000 },
-        { id: encodeId({ s: "pm", i: "pm-226", d: 226 }), title: "Nocturne Echo", artist: "Demo Synth", duration: 226, format: "flac", audioQuality: "HI_RES_LOSSLESS", _source: "pm", _tier: 2, _kbps: 3042 },
-        // Distinct 92s cut only on pm (>3s away) MUST remain visible!
-        { id: encodeId({ s: "pm", i: "pm-92", d: 92 }), title: "Nocturne Echo", artist: "Demo Synth", duration: 92, format: "flac", audioQuality: "LOSSLESS", _source: "pm", _tier: 1, _kbps: 950 },
+        { id: encodeId({ s: "kg", i: "kg-226", d: 226 }), title: "Nocturne Echo", artist: "Demo Synth", duration: 226, format: "flac", audioQuality: "HI_RES_LOSSLESS", _source: "kg", _tier: 2, _kbps: 2400 },
       ],
       { q: "nocturne echo demo synth", title: "Nocturne Echo", artist: "Demo Synth" },
     );
-    const pmTopIds = pmDeduped.map((t) => `${decodeId(t.id).s}:${decodeId(t.id).i}`);
-    assert.equal(pmTopIds.includes("pm:pm-226"), false);
-    assert.equal(pmTopIds.includes("pm:pm-92"), true);
-    const gdRow = pmDeduped.find((t) => decodeId(t.id).i === "gd-225");
-    const kwRow = pmDeduped.find((t) => decodeId(t.id).i === "kw-226");
-    assert.deepEqual(decodeId(gdRow.id).fb.map((f) => `${f.s}:${f.i}`), ["kw:kw-226", "pm:pm-226"]);
-    // 1s rounding diff (226 vs 225) MUST NOT place slow pm ahead of fast direct gd in kw's fb!
-    assert.deepEqual(decodeId(kwRow.id).fb.map((f) => `${f.s}:${f.i}`), ["gd:gd-225", "pm:pm-226"]);
+    const gdRow = speedOrderRanked.find((t) => decodeId(t.id).i === "gd-225");
+    const kwRow = speedOrderRanked.find((t) => decodeId(t.id).i === "kw-226");
+    assert.deepEqual(decodeId(gdRow.id).fb.map((f) => `${f.s}:${f.i}`), ["kw:kw-226", "kg:kg-226"]);
+    assert.deepEqual(decodeId(kwRow.id).fb.map((f) => `${f.s}:${f.i}`), ["gd:gd-225", "kg:kg-226"]);
   } finally {
     globalThis.fetch = origFetch;
     resetSourceMetrics();
@@ -3362,9 +2404,6 @@ test("per-mirror health cooldown, hedged racing loser-abort, broken-404 circuit 
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
-      if (u.includes("tracks.monochrome.st/track/")) {
-        prewarmedHosts.add("mono");
-      }
       if (u.includes("music.126.net/prewarm/") || u.includes("bd-lv.kuwo.cn/prewarm/")) {
         return new Response(flac16, {
           status: 206,
@@ -3386,10 +2425,8 @@ test("per-mirror health cooldown, hedged racing loser-abort, broken-404 circuit 
     const kwBadPic = autoSearchJson.tracks.find((t) => decodeId(t.id).i === "980202");
     assert.equal(kwHit?.artworkURL, "https://img4.kuwo.cn/star/albumcover/300/s4s12/34/980201.jpg");
     assert.equal(kwBadPic?.artworkURL, undefined);
-    // Both gd and kw were prewarmed in background (never mono), and auto+HI_RES_LOSSLESS requested hires!
     assert.equal(prewarmedHosts.has("gd"), true);
     assert.equal(prewarmedHosts.has("kw"), true);
-    assert.equal(prewarmedHosts.has("mono"), false);
     assert.ok(seenTierQualities.includes("hires"));
 
     // 7. Second-pass audit regressions: redirect mirror HTTP 200 {"status":"error","code":429} fails mirror;
@@ -3442,7 +2479,7 @@ test("per-mirror health cooldown, hedged racing loser-abort, broken-404 circuit 
     assert.equal(getMirrorSnapshot().gd.find((m) => m.mirror === "bileizhen")?.failures, 1);
 
     // 8. Late-settled Kuwo Latin track (past kwGraceMs) retained when gd has wrong-artist match;
-    //    Monochrome CJK bridge rescues short-cut JP queries when Kuwo/Deezer/iTunes miss and unifies mono into fb.
+    //    Kugou CJK bridge rescues short-cut JP queries when Kuwo/Deezer/iTunes miss and unifies kg into fb.
     resetSourceMetrics();
     globalThis.fetch = async (url) => {
       const u = String(url);
@@ -3455,9 +2492,7 @@ test("per-mirror health cooldown, hedged racing loser-abort, broken-404 circuit 
               result: {
                 songCount: 2,
                 songs: [
-                  // Native kana artist ("デモトリオ") + matching 218s runtime MUST unify with Mono romaji artist ("Demo Trio")!
                   { id: 981101, name: "スカイウィング", ar: [{ name: "デモトリオ" }], al: { name: "スカイウィング" }, dt: 218000 },
-                  // Unrelated artist with far-off duration (140s) must NOT falsely bridge!
                   { id: 981102, name: "スカイウィング", ar: [{ name: "別の歌手" }], al: { name: "Other" }, dt: 140000 },
                 ],
               },
@@ -3488,10 +2523,23 @@ test("per-mirror health cooldown, hedged racing loser-abort, broken-404 circuit 
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
-      if (u.includes("tracks.monochrome.st/search/tracks") && u.includes("sky")) {
+      if (u.includes("mobiles.kugou.com/api/v3/search/song") && u.includes("sky")) {
         return new Response(
           JSON.stringify({
-            tracks: [{ id: "mono-981", title: "スカイウィング", artistNames: ["Demo Trio"], duration: 218 }],
+            status: 1,
+            data: {
+              info: [
+                {
+                  hash: "kg981000000000000000000000000001",
+                  sqhash: "sq981000000000000000000000000001",
+                  sqfilesize: 26_000_000,
+                  duration: 218,
+                  songname: "スカイウィング",
+                  singername: "Demo Trio",
+                  album_name: "スカイウィング",
+                },
+              ],
+            },
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
@@ -3505,19 +2553,17 @@ test("per-mirror health cooldown, hedged racing loser-abort, broken-404 circuit 
       }
       return new Response(null, { status: 403 });
     };
-    const monoEnv = { MONO_BASE: "https://tracks.monochrome.st" };
-    const monoBridgeRes = await worker.fetch(
+    const kgBridgeRes = await worker.fetch(
       new Request("https://example.workers.dev/search?q=sky+wing+demo+trio&quality=auto&tier=LOSSLESS"),
-      monoEnv,
     );
-    const monoBridgeJson = await monoBridgeRes.json();
-    assert.equal(decodeId(monoBridgeJson.tracks[0].id).s, "gd");
-    assert.equal(decodeId(monoBridgeJson.tracks[0].id).i, "981101");
-    assert.equal(monoBridgeJson.tracks[0].title, "スカイウィング - sky wing");
-    assert.equal(monoBridgeJson.tracks[0].artist, "Demo Trio");
-    assert.equal(monoBridgeJson.tracks[0].duration, 218);
-    assert.deepEqual(decodeId(monoBridgeJson.tracks[0].id).fb.map((f) => f.s), ["mono"]);
-    const unrelatedCjk = monoBridgeJson.tracks.find((t) => decodeId(t.id).i === "981102");
+    const kgBridgeJson = await kgBridgeRes.json();
+    assert.equal(decodeId(kgBridgeJson.tracks[0].id).s, "gd");
+    assert.equal(decodeId(kgBridgeJson.tracks[0].id).i, "981101");
+    assert.equal(kgBridgeJson.tracks[0].title, "スカイウィング - sky wing");
+    assert.equal(kgBridgeJson.tracks[0].artist, "Demo Trio");
+    assert.equal(kgBridgeJson.tracks[0].duration, 218);
+    assert.deepEqual(decodeId(kgBridgeJson.tracks[0].id).fb.map((f) => f.s), ["kg"]);
+    const unrelatedCjk = kgBridgeJson.tracks.find((t) => decodeId(t.id).i === "981102");
     if (unrelatedCjk) {
       assert.equal(unrelatedCjk.title, "スカイウィング");
     }
@@ -3530,8 +2576,8 @@ test("per-mirror health cooldown, hedged racing loser-abort, broken-404 circuit 
     assert.equal(lateKwJson.tracks[0].title, "Bright Day (Explicit)");
     assert.equal(lateKwJson.tracks[0].artist, "D.E.M.");
 
-    // 9. Bilingual title+artist params (BitChord-X exact shape): native-kana gd/kw rows unify with
-    //    romaji-artist mono rows BEFORE ranking so fast gd wins slot #0 with fb=[kw, mono].
+    // 9. Bilingual title+artist params: native-kana gd/kw rows unify with
+    //    romaji-artist kg rows BEFORE ranking so fast gd wins slot #0 with fb=[kw, kg].
     resetSourceMetrics();
     globalThis.fetch = async (url) => {
       const u = String(url);
@@ -3556,10 +2602,23 @@ test("per-mirror health cooldown, hedged racing loser-abort, broken-404 circuit 
           { status: 200, headers: { "content-type": "text/plain" } },
         );
       }
-      if (u.includes("tracks.monochrome.st/search/tracks")) {
+      if (u.includes("mobiles.kugou.com/api/v3/search/song")) {
         return new Response(
           JSON.stringify({
-            tracks: [{ id: "mono-982", title: "スターウェイブ", artistNames: ["Demo Trio"], duration: 216 }],
+            status: 1,
+            data: {
+              info: [
+                {
+                  hash: "kg982000000000000000000000000001",
+                  sqhash: "sq982000000000000000000000000001",
+                  sqfilesize: 26_000_000,
+                  duration: 216,
+                  songname: "スターウェイブ",
+                  singername: "Demo Trio",
+                  album_name: "スターウェイブ",
+                },
+              ],
+            },
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
@@ -3570,22 +2629,18 @@ test("per-mirror health cooldown, hedged racing loser-abort, broken-404 circuit 
       new Request(
         `https://example.workers.dev/search?q=${encodeURIComponent("star wave demo trio")}&title=${encodeURIComponent("スターウェイブ - Star Wave")}&artist=${encodeURIComponent("Demo Trio")}&quality=auto&tier=LOSSLESS`,
       ),
-      monoEnv,
     );
     const biExactJson = await biExactRes.json();
     assert.equal(decodeId(biExactJson.tracks[0].id).s, "gd");
     assert.equal(decodeId(biExactJson.tracks[0].id).i, "982101");
     assert.equal(biExactJson.tracks[0].title, "スターウェイブ - Star Wave");
     assert.equal(biExactJson.tracks[0].artist, "Demo Trio");
-    assert.deepEqual(decodeId(biExactJson.tracks[0].id).fb.map((f) => f.s), ["kw", "mono"]);
+    assert.deepEqual(decodeId(biExactJson.tracks[0].id).fb.map((f) => f.s), ["kw", "kg"]);
 
-    // Reversed "Latin (CJK)" title must keep bridged full-length studio cut ahead of 91s Latin cut,
-    // and a clean Latin-titled mono track prevents homonymous wrong-artist CJK tracks from hijacking!
     const biRevRes = await worker.fetch(
       new Request(
         `https://example.workers.dev/search?q=${encodeURIComponent("star wave demo trio")}&title=${encodeURIComponent("Star Wave (スターウェイブ)")}&artist=${encodeURIComponent("Demo Trio")}&quality=auto&tier=LOSSLESS`,
       ),
-      monoEnv,
     );
     const biRevJson = await biRevRes.json();
     assert.equal(decodeId(biRevJson.tracks[0].id).i, "982101");
@@ -3596,7 +2651,7 @@ test("per-mirror health cooldown, hedged racing loser-abort, broken-404 circuit 
   }
 });
 
-test("opt-in Monochrome disabled by default and Kugou search, hires->flac retry, 403 cooldown, and selective prewarm", async () => {
+test("Kugou search, hires->flac retry, .kgm rejection, 403 cooldown, selective prewarm, and removed-source rejection", async () => {
   resetSourceMetrics();
   assert.equal(cleanKugouArtist("Soloist A、Ensemble B &amp; Friends"), "Soloist A, Ensemble B & Friends");
   assert.equal(isValidSourceRef({ s: "kg", i: "abcdef0123456789abcdef0123456789", d: 210 }), true);
@@ -3705,7 +2760,7 @@ test("opt-in Monochrome disabled by default and Kugou search, hires->flac retry,
       return new Response(null, { status: 404 });
     };
 
-    // 1. Default env: Monochrome makes zero requests on /search and returns 404 on /stream/{mono}.
+    // 1. Removed source IDs return 404 on /stream and make zero upstream requests.
     const monoDisabledStream = await worker.fetch(
       new Request(`https://example.workers.dev/stream/${encodeId({ s: "mono", i: "m-disabled", d: 200 })}`),
     );
@@ -3912,14 +2967,10 @@ test("opt-in Monochrome disabled by default and Kugou search, hires->flac retry,
     assert.equal(err503Calls.length, 1);
     assert.equal(err503Calls[0].includes("quality=hires"), true);
 
-    // 8. Disabled mono in /stream fb chain is filtered out before circuit-bypass slots.
+    // 8. Circuit-open failover bypasses open circuits on gd -> kg cleanly.
     resetSourceMetrics();
-    recordSourceLatency("mono", 300, false, 401, null, "stream");
-    recordSourceLatency("mono", 300, false, 401, null, "stream");
     recordSourceLatency("gd", 500, false, 500, null, "stream");
     recordSourceLatency("gd", 500, false, 500, null, "stream");
-    recordSourceLatency("kw", 500, false, 500, null, "stream");
-    recordSourceLatency("kw", 500, false, 500, null, "stream");
     recordSourceLatency("kg", 500, false, 500, null, "stream");
     recordSourceLatency("kg", 500, false, 500, null, "stream");
     globalThis.fetch = async (url) => {
@@ -3939,19 +2990,270 @@ test("opt-in Monochrome disabled by default and Kugou search, hires->flac retry,
       return new Response(null, { status: 404 });
     };
     const bypassChainId = encodeId({
-      s: "mono",
-      i: "m-dead",
+      s: "gd",
+      i: "999999",
       d: 210,
-      fb: [
-        { s: "gd", i: "999999", d: 210 },
-        { s: "kg", i: "bypasskg333333333333333333333333", d: 210 },
-      ],
+      fb: [{ s: "kg", i: "bypasskg333333333333333333333333", d: 210 }],
     });
     const bypassChainRes = await worker.fetch(
       new Request(`https://example.workers.dev/stream/${bypassChainId}?quality=lossless`),
     );
     assert.equal(bypassChainRes.status, 200);
     assert.equal((await bypassChainRes.json()).url, "https://fsandroid.tx.kugou.com/down/bypass.flac");
+  } finally {
+    globalThis.fetch = origFetch;
+    resetSourceMetrics();
+  }
+});
+
+test("cross-script CJK artist bridge on Latin titles and acoustic/remix soft penalty", async () => {
+  resetSourceMetrics();
+
+  // 1. Acoustic and remix versions are soft-penalized unless explicitly requested.
+  const studioScore = relevanceScore(
+    { title: "Signal Pulse", artist: "Demo Solo", album: "Signal Pulse" },
+    "Signal Pulse",
+    "Demo Solo",
+    "signal pulse demo solo",
+  );
+  const acousticScore = relevanceScore(
+    { title: "Signal Pulse (Acoustic Version)", artist: "Demo Solo", album: "Signal Pulse (Acoustic)" },
+    "Signal Pulse",
+    "Demo Solo",
+    "signal pulse demo solo",
+  );
+  const remixScore = relevanceScore(
+    { title: "Signal Pulse (Club Remix)", artist: "Demo Solo", album: "Remixes" },
+    "Signal Pulse",
+    "Demo Solo",
+    "signal pulse demo solo",
+  );
+  assert.ok(studioScore > acousticScore);
+  assert.ok(studioScore > remixScore);
+  const explicitAcousticScore = relevanceScore(
+    { title: "Signal Pulse (Acoustic Version)", artist: "Demo Solo", album: "Signal Pulse (Acoustic)" },
+    "",
+    "",
+    "signal pulse acoustic demo solo",
+  );
+  assert.ok(explicitAcousticScore > acousticScore);
+
+  const origFetch = globalThis.fetch;
+  try {
+    // 2. Deezer JA+EN bridges Latin-title + CJK-artist (mixed Latin+CJK artist) on q-only and title+artist queries,
+    // skipping Deezer Remix results and ranking the studio original #1 above Acoustic/Remix cuts.
+    globalThis.fetch = async (url, opts = {}) => {
+      const u = String(url);
+      if (u.includes("api.deezer.com/search")) {
+        const isJa = String(opts.headers?.["accept-language"] || "").startsWith("ja");
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 501,
+                isrc: "JPDM02600501",
+                title: isJa ? "Glass Horizon (Test Remix)" : "Glass Horizon (Test Remix)",
+                artist: { name: isJa ? "AB from 硝子楽団" : "AB from Garasu Gakudan" },
+                duration: 230,
+              },
+              {
+                id: 502,
+                isrc: "JPDM02600502",
+                title: isJa ? "glass horizon" : "Glass Horizon",
+                artist: { name: isJa ? "AB from 硝子楽団" : "AB from Garasu Gakudan" },
+                duration: 240,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("music.163.com/api/cloudsearch/pc")) {
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            result: {
+              songCount: 5,
+              songs: [
+                { id: 77101, name: "Glass Horizon (Acoustic Version)", ar: [{ name: "AB from 硝子楽団" }], al: { name: "Acoustic EP" }, dt: 228000 },
+                { id: 77102, name: "Glass Horizon", ar: [{ name: "AB from 硝子楽団" }], al: { name: "Glass World" }, dt: 240000 },
+                { id: 77103, name: "Glass Horizon (Club Remix)", ar: [{ name: "AB from 硝子楽団" }], al: { name: "Remix EP" }, dt: 232000 },
+                { id: 77104, name: "Glass Horizon", ar: [{ name: "AI硝子楽団翻唱" }], al: { name: "Cover" }, dt: 240000 },
+                { id: 77105, name: "Glass Horizon", ar: [{ name: "硝子楽団" }], al: { name: "Group Album" }, dt: 240000 },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("search.kuwo.cn/r.s")) {
+        return new Response(
+          JSON.stringify({
+            abslist: [
+              { MUSICRID: "MUSIC_88102", SONGNAME: "Glass Horizon", ARTIST: "AB from 硝子楽団", ALBUM: "Glass World", DURATION: "240" },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    const qOnlyRes = await worker.fetch(
+      new Request(
+        `https://example.workers.dev/search?quality=auto&tier=LOSSLESS&q=${encodeURIComponent("glass horizon ab from garasu gakudan")}`,
+      ),
+    );
+    assert.equal(qOnlyRes.status, 200);
+    const qOnlyBody = await qOnlyRes.json();
+    assert.equal(qOnlyBody.tracks[0].title, "Glass Horizon");
+    assert.equal(qOnlyBody.tracks[0].artist, "AB from Garasu Gakudan");
+    assert.equal(qOnlyBody.tracks[0].duration, 240);
+    // Cover/AI uploader and parent group must NOT be rewritten to the solo Latin artist.
+    assert.equal(
+      qOnlyBody.tracks.some((t) => t.album === "Cover" && t.artist === "AB from Garasu Gakudan"),
+      false,
+    );
+    assert.equal(
+      qOnlyBody.tracks.some((t) => t.album === "Group Album" && t.artist === "AB from Garasu Gakudan"),
+      false,
+    );
+
+    // Also works for title+artist clients even when partial Latin tokens ("AB") raise Wave 1 relevance.
+    const taRes = await worker.fetch(
+      new Request(
+        `https://example.workers.dev/search?quality=auto&tier=LOSSLESS&title=${encodeURIComponent("Glass Horizon")}&artist=${encodeURIComponent("AB from Garasu Gakudan")}`,
+      ),
+    );
+    assert.equal(taRes.status, 200);
+    const taBody = await taRes.json();
+    assert.equal(taBody.tracks[0].title, "Glass Horizon");
+    assert.equal(taBody.tracks[0].artist, "AB from Garasu Gakudan");
+
+    // 3. iTunes JP+US fallback bridges pure-kanji artist when Deezer fails, even if a later row has a CJK title
+    // and Wave 1 returns empty before Wave 2 hits with the bridged CJK artist query.
+    let sawWave2CjkArtist = false;
+    globalThis.fetch = async (url, opts = {}) => {
+      const u = String(url);
+      if (u.includes("api.deezer.com/search")) {
+        return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (u.includes("itunes.apple.com/search")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              { trackId: 882000, trackName: "Unrelated Track", artistName: "架空歌手", trackTimeMillis: 200000 },
+              { trackId: 882001, trackName: "NIGHT DRIVE", artistName: "架空歌手", trackTimeMillis: 194000 },
+              { trackId: 882002, trackName: "別の曲", artistName: "架空歌手", trackTimeMillis: 210000 },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("itunes.apple.com/lookup?id=882002")) {
+        return new Response(
+          JSON.stringify({
+            results: [{ trackId: 882002, trackName: "Other Song", artistName: "Kakuu Kashu" }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("itunes.apple.com/lookup?id=882001")) {
+        return new Response(
+          JSON.stringify({
+            results: [{ trackId: 882001, trackName: "NIGHT DRIVE", artistName: "Kakuu Kashu" }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("music.163.com/api/cloudsearch/pc")) {
+        const decoded = decodeURIComponent(`${u} ${String(opts?.body || "")}`);
+        if (decoded.includes("架空歌手")) {
+          sawWave2CjkArtist = true;
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              result: {
+                songCount: 1,
+                songs: [{ id: 77201, name: "NIGHT DRIVE", ar: [{ name: "架空歌手" }], al: { name: "NIGHT DRIVE" }, dt: 194000 }],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ code: 200, result: { songCount: 0, songs: [] } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+    const itRes = await worker.fetch(
+      new Request(
+        `https://example.workers.dev/search?quality=auto&tier=LOSSLESS&q=${encodeURIComponent("night drive kakuu kashu")}`,
+      ),
+    );
+    assert.equal(itRes.status, 200);
+    const itBody = await itRes.json();
+    assert.equal(sawWave2CjkArtist, true);
+    assert.equal(itBody.tracks[0].title, "NIGHT DRIVE");
+    assert.equal(itBody.tracks[0].artist, "Kakuu Kashu");
+    assert.equal(itBody.tracks[0].duration, 194);
+
+    // 4. Transient bridge failure on unmatched CJK artist (title+artist with partial Latin token) must NOT be cached.
+    let bridgeAttempt = 0;
+    globalThis.fetch = async (url, opts = {}) => {
+      const u = String(url);
+      if (u.includes("api.deezer.com/search")) {
+        if (bridgeAttempt === 1) return new Response(null, { status: 503 });
+        const isJa = String(opts.headers?.["accept-language"] || "").startsWith("ja");
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 509,
+                isrc: "JPDM02600509",
+                title: "Neon Pulse",
+                artist: { name: isJa ? "XY from 仮想団" : "XY from Kasou Dan" },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("itunes.apple.com/search")) {
+        return new Response(null, { status: 503 });
+      }
+      if (u.includes("music.163.com/api/cloudsearch/pc")) {
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            result: {
+              songCount: 1,
+              songs: [{ id: 77301, name: "Neon Pulse", ar: [{ name: "XY from 仮想団" }], al: { name: "Neon" }, dt: 215000 }],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    };
+    bridgeAttempt = 1;
+    const retry1 = await worker.fetch(
+      new Request(
+        `https://example.workers.dev/search?quality=auto&tier=LOSSLESS&title=${encodeURIComponent("Neon Pulse")}&artist=${encodeURIComponent("XY from Kasou Dan")}`,
+      ),
+    );
+    const retry1Body = await retry1.json();
+    assert.equal(retry1Body.tracks[0].artist, "XY from 仮想団");
+    bridgeAttempt = 2;
+    const retry2 = await worker.fetch(
+      new Request(
+        `https://example.workers.dev/search?quality=auto&tier=LOSSLESS&title=${encodeURIComponent("Neon Pulse")}&artist=${encodeURIComponent("XY from Kasou Dan")}`,
+      ),
+    );
+    const retry2Body = await retry2.json();
+    assert.equal(retry2Body.tracks[0].artist, "XY from Kasou Dan");
   } finally {
     globalThis.fetch = origFetch;
     resetSourceMetrics();
