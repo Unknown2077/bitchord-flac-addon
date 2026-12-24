@@ -11,14 +11,14 @@
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg?style=flat-square)](LICENSE)
 [![GitHub Stars](https://img.shields.io/github/stars/Unknown2077/bitchord-flac-addon?style=flat-square&logo=github)](https://github.com/Unknown2077/bitchord-flac-addon/stargazers)
 
-[Quick Start](#quick-start) · [Features](#features) · [Sources](#sources) · [Architecture](#architecture) · [Configuration](#configuration) · [API](#api-endpoints)
+[Live Demo](https://bitchord-flac.vercel.app) · [Quick Start](#quick-start) · [Features](#features) · [Sources](#sources) · [Architecture](#architecture) · [Configuration](#configuration) · [API](#api-endpoints)
 
 </div>
 
 ---
 
 > [!TIP]
-> **No fork needed to self-host.** Clone directly and update anytime with `git pull && npm run deploy` so you never fall behind on upstream resolver fixes. If this addon works well for you, consider giving it a **Star** to bookmark updates and help other BitChord users find it.
+> **Want to test it before deploying?** Try the [hosted 7-day demo](https://bitchord-flac.vercel.app) (50 streams/day, GitHub sign-in). When ready to self-host on your own Cloudflare Worker, use the one-command installer below and consider giving the repo a **Star** to bookmark updates.
 
 ---
 
@@ -35,7 +35,7 @@
 ```mermaid
 flowchart LR
     Client["BitChord Client"] --> Search["GET /search"]
-    Search --> Wave1["Parallel Catalog Search (NetEase, Kuwo, Kugou, Archive, optional Mono/PM)"]
+    Search --> Wave1["Parallel Catalog Search (NetEase, Kuwo, Kugou)"]
     Wave1 --> Bridge{"Direct CDN Miss or Short Cut?"}
     Bridge -- "Yes (Latin Query)" --> Meta["Cross-Script Metadata Bridge (Deezer JA+EN / iTunes JP+US)"]
     Meta --> Wave2["Targeted CJK Catalog Lookup"]
@@ -53,7 +53,27 @@ flowchart LR
 
 ### 1. Deploy Your Own Worker
 
-Requires a free [Cloudflare account](https://dash.cloudflare.com/sign-up) and [Node.js 22+](https://nodejs.org/).
+Requires a free [Cloudflare account](https://dash.cloudflare.com/sign-up).
+
+**One-click in browser (no terminal required):**
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Unknown2077/bitchord-flac-addon)
+
+**Or one-command install & update (requires [Node.js 22+](https://nodejs.org/) and `git`):**
+
+- **Linux / macOS:**
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/Unknown2077/bitchord-flac-addon/main/scripts/install.sh | bash
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  irm https://raw.githubusercontent.com/Unknown2077/bitchord-flac-addon/main/scripts/install.ps1 | iex
+  ```
+
+The script clones (or updates) the repo, installs dependencies, signs you in to Cloudflare, deploys the Worker, optionally generates a private `ADDON_SECRET`, and prints your ready-to-paste BitChord manifest URL.
+
+<details>
+<summary><strong>Manual install steps</strong></summary>
 
 ```bash
 git clone https://github.com/Unknown2077/bitchord-flac-addon.git
@@ -63,11 +83,7 @@ npx wrangler login
 npm run deploy
 ```
 
-Wrangler prints your live Worker URL:
-
-```text
-https://flac-unknown2077.your-subdomain.workers.dev
-```
+</details>
 
 ### 2. Add to BitChord
 
@@ -88,10 +104,10 @@ https://flac-unknown2077.your-subdomain.workers.dev
 
 ### 3. Updating Later
 
-Upstream resolvers change periodically. Because you cloned instead of forking, updating is one command:
+Upstream resolvers change periodically. Re-run the one-command installer above, or run:
 
 ```bash
-git pull && npm run deploy
+cd ~/bitchord-flac-addon && git pull && npm run deploy
 ```
 
 ## Sources
@@ -105,9 +121,6 @@ Enabled out of the box and routed automatically by live latency and health:
 | **NetEase** | 16-bit / 24-bit FLAC | Direct CDN | Metadata, artwork, and hedged multi-host non-CF resolver pool with per-mirror health tracking. |
 | **Kuwo** | 16-bit FLAC | Direct CDN | Independent catalog with cover artwork, `SONGNAME` take-marker preservation, and hedged multi-host resolver failover. |
 | **Kugou** | 16-bit / 24-bit FLAC | Direct CDN | Secondary direct-CDN FLAC catalog (`sqhash`-gated with 400px artwork and automatic `hires -> flac` fallback). |
-| **Internet Archive** | 16-bit / 24-bit FLAC | Direct CDN | Archived albums, public-domain classics, and live recordings. |
-| **Monochrome** *(optional)* | 16-bit / 24-bit FLAC | Direct Stream | Enabled only when `MONO_BASE` is set to an unauthenticated self-hosted `hifi-api` instance. |
-| **PencariMusic** *(optional)* | 16-bit / 24-bit FLAC | Self-healing Range Proxy | Enabled only when `PENCARI_BASE` is set. |
 
 ### Cross-Script Metadata Bridges *(Metadata Only)*
 
@@ -125,8 +138,6 @@ Copy [.dev.vars.example](.dev.vars.example) to `.dev.vars` for local development
 | Variable | Required | Purpose |
 | --- | --- | --- |
 | `ADDON_SECRET` | No | Locks all routes behind `/YOUR_SECRET/...` so only you can access your Worker. |
-| `MONO_BASE` | No | Enables the optional Monochrome / self-hosted `hifi-api` source (disabled when unset). |
-| `PENCARI_BASE` | No | Enables the optional PencariMusic fallback source and self-healing Range proxy. |
 
 <details>
 <summary><strong>Advanced upstream, bridge, and resolver URL overrides</strong></summary>
@@ -135,7 +146,7 @@ All defaults are documented in [.dev.vars.example](.dev.vars.example).
 
 | Variable(s) | Purpose |
 | --- | --- |
-| `GD_BASE`, `NETEASE_SEARCH_URL`, `KUWO_SEARCH_URL`, `KUGOU_SEARCH_URL`, `ARCHIVE_BASE` | Override primary catalog search or stream upstream URLs. |
+| `GD_BASE`, `NETEASE_SEARCH_URL`, `KUWO_SEARCH_URL`, `KUGOU_SEARCH_URL` | Override primary catalog search or stream upstream URLs. |
 | `DEEZER_BASE`, `ITUNES_BASE` | Override cross-script metadata bridge endpoints. |
 | `NETEASE_KXWA_BASE`, `NETEASE_BILEIZHEN_BASE`, `NETEASE_JFJT_BASE`, `NETEASE_QIJIEYA_BASE`, `KUWO_HAITANGW_BASE`, `KUWO_NXINXZ_BASE`, `KUGOU_KXWA_BASE` | Override NetEase, Kuwo, and Kugou stream resolver pool hosts. |
 
@@ -151,7 +162,6 @@ All defaults are documented in [.dev.vars.example](.dev.vars.example).
 | `GET /manifest.json` | BitChord addon manifest (`ETag` + `304` supported). |
 | `GET /search?q=...&title=...&artist=...&quality=auto\|lossless\|hires\|strict&tier=...` | Speed-ranked lossless search with embedded duration-safe failover chains and top-2 background prewarming. |
 | `GET /stream/{id}?quality=auto\|lossless\|hires\|strict&tier=...` | Resolves and probes the best verified lossless stream URL. |
-| `GET /play/pm/{id}` | Self-healing HTTP Range audio proxy (active when `PENCARI_BASE` is set). |
 | `GET /benchmark` | Live source ranking, per-mirror health/cooldown telemetry, and circuit-breaker status (`?probe=1` to actively test). |
 
 ## Development & Tests
