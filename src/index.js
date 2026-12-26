@@ -1,4 +1,4 @@
-// BitChord addon: Speed-Benchmarked Lossless FLAC Aggregator (v1.2.0)
+// BitChord addon: Speed-Benchmarked Lossless FLAC Aggregator (v1.2.1)
 // - Verified 16-bit and 24-bit Lossless FLAC across 3 direct-CDN catalogs (gd -> kw -> kg)
 // - Hedged mirror pools, circuit breakers, cross-script CJK bridging, and L1/L2 SWR caching
 // Protocol: https://bitchord.kushagrasingh.in/docs
@@ -80,13 +80,17 @@ import {
   durationSeconds,
   encodeId,
   estimateKbps,
+  extractLeakedPackagingAsides,
   isExplicitLossyUrl,
   isSafeUpstreamUrl,
   isValidSourceRef,
   normalizeCjkCore,
   normalizeText,
+  parseBitrateKbps,
   parseQualityMode,
   safeList,
+  stripLeakedPackagingWords,
+  stripPackagingAsides,
   timingSafeEqualStr,
   tokenize,
 } from "./utils.js";
@@ -104,6 +108,7 @@ export {
   encodeId,
   estimateKbps,
   extractBilingualTitle,
+  extractLeakedPackagingAsides,
   getBenchmarkSnapshot,
   getMirrorSnapshot,
   getSourceScore,
@@ -113,6 +118,7 @@ export {
   isMp4Header,
   isSafeUpstreamUrl,
   isValidSourceRef,
+  parseBitrateKbps,
   parseFlacHeader,
   parseKuwoJson,
   parseQualityMode,
@@ -124,6 +130,8 @@ export {
   resetMirrorMetrics,
   resetSourceMetrics,
   safeFetch,
+  stripLeakedPackagingWords,
+  stripPackagingAsides,
 };
 
 export function matchRoute(pathname) {
@@ -304,7 +312,10 @@ async function handleSearch(url, env, ctx, edgeCacheEnabled) {
   const title = (url.searchParams.get("title") || "").trim().slice(0, MAX_QUERY_LENGTH);
   const artist = (url.searchParams.get("artist") || "").trim().slice(0, MAX_QUERY_LENGTH);
   const rawQuery = (q || `${artist} ${title}`.trim()).slice(0, MAX_QUERY_LENGTH);
-  const effectiveQuery = cleanSearchQuery(rawQuery).slice(0, MAX_QUERY_LENGTH);
+  const effectiveQuery = stripLeakedPackagingWords(cleanSearchQuery(rawQuery), title, artist).slice(
+    0,
+    MAX_QUERY_LENGTH,
+  );
   const { preferFastCd, strictOnly } = parseQualityMode(
     url.searchParams.get("quality"),
     url.searchParams.get("tier"),
@@ -323,8 +334,8 @@ async function handleSearch(url, env, ctx, edgeCacheEnabled) {
   const titleKey = encodeURIComponent(title.toLowerCase());
   const artistKey = encodeURIComponent(artist.toLowerCase());
   const modeTag = `${preferFastCd ? "cd" : "hr"}-${strictOnly ? "st" : "hq"}`;
-  const searchCacheKey = `search:v15:${modeTag}:${key}:${titleKey}:${artistKey}`;
-  const emptyCacheKey = `search-empty:v15:${modeTag}:${key}:${titleKey}:${artistKey}`;
+  const searchCacheKey = `search:v17:${modeTag}:${key}:${titleKey}:${artistKey}`;
+  const emptyCacheKey = `search-empty:v17:${modeTag}:${key}:${titleKey}:${artistKey}`;
 
   if (getL1(emptyCacheKey) === true) {
     return json({ tracks: [] });
@@ -451,10 +462,21 @@ async function handleSearch(url, env, ctx, edgeCacheEnabled) {
       }
 
       let initialRanked = rankAll(gd, kw, kg);
-      if (fastCutoffUsed && initialRanked.length === 0) {
-        fastCutoffUsed = false;
-        [kw, kg] = await Promise.all([kwPromise, kgPromise]);
+      let topInitialRel = initialRanked.length
+        ? relevanceScore(initialRanked[0], title, artist, effectiveQuery)
+        : 0;
+      if (fastCutoffUsed && (initialRanked.length === 0 || topInitialRel < 70)) {
+        const [fullKw, fullKg] = await Promise.all([
+          kw.length > 0 ? kw : raceWithTimeout(kwPromise, 3200, []),
+          kg.length > 0 ? kg : raceWithTimeout(kgPromise, 2600, []),
+        ]);
+        if (fullKw.length > kw.length) kw = fullKw;
+        if (fullKg.length > kg.length) kg = fullKg;
+        if (initialRanked.length === 0) fastCutoffUsed = false;
         initialRanked = rankAll(gd, kw, kg);
+        topInitialRel = initialRanked.length
+          ? relevanceScore(initialRanked[0], title, artist, effectiveQuery)
+          : 0;
       }
 
       const normEffQuery = normalizeText(effectiveQuery);
@@ -528,7 +550,7 @@ async function handleSearch(url, env, ctx, edgeCacheEnabled) {
         isDirectSubtitleOrCoverCandidate,
         bestRowHasUnmatchedCjkArtist,
       } = computeDirectSummary(gd, kw, kg);
-      let topInitialRel = initialRanked.length
+      topInitialRel = initialRanked.length
         ? relevanceScore(initialRanked[0], title, artist, effectiveQuery)
         : 0;
       const isShortDirectOnly = !title && !artist && topDirectRel >= 70 && !topDirectHasFullLength;

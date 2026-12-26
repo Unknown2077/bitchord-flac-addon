@@ -1,4 +1,5 @@
 import {
+  CJK_CHAR_RE,
   CJK_CORE_STRIP_RE,
   DEFAULT_GD_BASE,
   DEFAULT_KUGOU_SEARCH_URL,
@@ -12,6 +13,7 @@ import {
   DEFAULT_NETEASE_SEARCH_URL,
   DUMMY_AUDIO_HOST_RE,
   MAX_TRACK_ID_LENGTH,
+  PENALTY_TAG_REGEXES,
 } from "./config.js";
 
 function toBase64Url(text) {
@@ -162,18 +164,99 @@ export function estimateKbps(sizeBytes, durationSec) {
 }
 
 export function parseBitrateKbps(rawBr) {
-  const brMatch = /^\s*(\d+)/.exec(String(rawBr ?? ""));
+  const brMatch = /^\s*(\d+(?:\.\d+)?(?:e[+-]?\d+)?)/i.exec(String(rawBr ?? ""));
   const rawNum = brMatch ? Number(brMatch[1]) : 0;
-  return rawNum > 10000 ? Math.round(rawNum / 1000) : rawNum;
+  if (!Number.isFinite(rawNum) || rawNum <= 0) return 0;
+  return rawNum > 10000 ? Math.round(rawNum / 1000) : Math.round(rawNum);
+}
+
+const PACKAGING_ASIDE_RE =
+  /\b(?:ncs|official|video|audio|lyric(?:s|al)?|hd|hq|4k|release|visualizer|mv|soundtrack|motion\s+picture|original\s+score|ost|explicit|clean|remaster(?:ed)?|deluxe|expanded|anniversary|bonus|(?:album|single|original|radio|studio|standard|full|movie|film)\s+version|radio\s+edit)\b|^\s*(?:from|feat\.?|ft\.?|featuring|with)\b/i;
+
+const ASIDE_KEEP_VARIANT_RE = /\b(?:cover|tribute|demo|mix|edit|extended|dub|nightcore|reverb|lofi|orchestral|symphonic)\b/i;
+
+const CLIENT_VERSION_LEAK_RE = /\b(?:version|edit|part|pt)\b/gi;
+
+const CLIENT_NEUTRAL_SEGMENTS = new Set([
+  "albumversion",
+  "originalversion",
+  "originalmix",
+  "singleversion",
+  "radioversion",
+  "radioedit",
+  "stereoversion",
+  "monoversion",
+  "studioversion",
+  "fullversion",
+  "standardversion",
+  "explicitversion",
+  "deluxeversion",
+  "originaltrack",
+]);
+
+function isStrippablePackagingAside(content) {
+  if (!content) return true;
+  if (PENALTY_TAG_REGEXES.some((re) => re.test(content))) return false;
+  if (CJK_CHAR_RE.test(content) && !PACKAGING_ASIDE_RE.test(content)) return false;
+  if (!PACKAGING_ASIDE_RE.test(content)) return false;
+  if (/\bradio\s+edit\b/i.test(content)) return true;
+  if (ASIDE_KEEP_VARIANT_RE.test(content) && !/^\s*(?:from|feat\.?|ft\.?|featuring|with)\b/i.test(content)) {
+    return false;
+  }
+  return true;
+}
+
+export function stripPackagingAsides(raw) {
+  const str = String(raw || "");
+  if (!str) return "";
+  const stripped = str
+    .replace(/[(\[（【]([^()\[\]（）【】]+)[)\]）】]/g, (match, inner) =>
+      isStrippablePackagingAside(inner.trim()) ? " " : match,
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+  return stripped || str.trim();
+}
+
+export function extractLeakedPackagingAsides(rawTitle) {
+  const str = String(rawTitle || "");
+  if (!str) return { asides: [], leakedWords: [] };
+  const asides = [];
+  const leakedWords = new Set();
+  const re = /[(\[（【]([^()\[\]（）【】]+)[)\]）】]/g;
+  let match;
+  while ((match = re.exec(str)) !== null) {
+    const content = match[1].trim();
+    if (!content || !isStrippablePackagingAside(content)) continue;
+    const compact = content.toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (CLIENT_NEUTRAL_SEGMENTS.has(compact)) continue;
+    const leaks = content.match(CLIENT_VERSION_LEAK_RE);
+    if (!leaks || leaks.length === 0) continue;
+    asides.push(match[0].trim());
+    for (const word of leaks) leakedWords.add(word.toLowerCase());
+  }
+  return { asides, leakedWords: Array.from(leakedWords) };
+}
+
+export function stripLeakedPackagingWords(query, title, artist = "") {
+  const baseQuery = String(query || "").trim();
+  if (!baseQuery || !title) return baseQuery;
+  const { leakedWords } = extractLeakedPackagingAsides(title);
+  if (leakedWords.length === 0) return baseQuery;
+  const keepText = `${stripPackagingAsides(title)} ${artist}`.toLowerCase();
+  const toStrip = leakedWords.filter((word) => !new RegExp(`\\b${word}\\b`, "i").test(keepText));
+  if (toStrip.length === 0) return baseQuery;
+  const cleaned = baseQuery
+    .replace(new RegExp(`\\b(?:${toStrip.join("|")})\\b`, "gi"), " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned || baseQuery;
 }
 
 export function cleanSearchQuery(raw) {
-  const cleaned = String(raw || "")
-    .replace(/\[[^\]]*(?:ncs|official|video|audio|lyric|hd|hq|4k|release|visualizer|mv)[^\]]*\]/gi, " ")
-    .replace(/\([^)]*(?:official|video|audio|lyric|hd|hq|4k|visualizer|mv)[^)]*\)/gi, " ")
-    .replace(/\((?:feat\.?|ft\.?|with)\b[^)]*\)/gi, " ")
-    .replace(/\[(?:feat\.?|ft\.?|with)\b[^\]]*\]/gi, " ")
+  const cleaned = stripPackagingAsides(raw)
     .replace(/\s+[-–—|]\s+/g, " ")
+    .replace(/\s+&\s+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
   return cleaned || String(raw || "").trim();

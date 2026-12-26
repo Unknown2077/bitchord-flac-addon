@@ -186,7 +186,7 @@ export async function searchKuwo(q, ctx = null, { ignoreCircuit = false, env = n
   url.searchParams.set("rformat", "json");
   url.searchParams.set("encoding", "utf8");
   url.searchParams.set("pn", "0");
-  url.searchParams.set("rn", "6");
+  url.searchParams.set("rn", "10");
   url.searchParams.set("vipver", "1");
 
   const t0 = Date.now();

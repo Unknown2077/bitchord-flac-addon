@@ -36,7 +36,7 @@ export async function searchGdNetease(q, ctx = null, { ignoreCircuit = false, en
   if (!q) return [];
   if (!ignoreCircuit && isCircuitOpen("gd")) return [];
 
-  const neUrl = `${getNeteaseSearchUrl(env)}?s=${encodeURIComponent(q)}&type=1&limit=6`;
+  const neUrl = `${getNeteaseSearchUrl(env)}?s=${encodeURIComponent(q)}&type=1&limit=10`;
   const neRes = await fetchJsonWithStatus(neUrl, 2200, NETEASE_HEADERS);
   const neSongs = neRes.ok ? neRes.data?.result?.songs : null;
   if (neRes.ok && neRes.data?.code === 200 && Number(neRes.data?.result?.songCount) === 0) {
@@ -71,7 +71,7 @@ export async function searchGdNetease(q, ctx = null, { ignoreCircuit = false, en
     if (out.length > 0) return out;
   }
 
-  const url = `${getGdBase(env)}?types=search&source=netease&name=${encodeURIComponent(q)}&count=6&pages=1`;
+  const url = `${getGdBase(env)}?types=search&source=netease&name=${encodeURIComponent(q)}&count=10&pages=1`;
   let res = await fetchJsonWithStatus(url, 2200, GD_HEADERS);
   if (!res.ok && isRetryableUpstreamStatus(res.status)) {
     await new Promise((r) => setTimeout(r, 250));
@@ -123,16 +123,46 @@ async function resolveGdNetease(
       name: "kxwa",
       timeoutMs: 2100,
       run: async (timeout, signal) => {
-        const quality = preferFastCd ? "flac" : "hires";
-        const url = `${getNeteaseKxwaBase(env)}/?source=wy&songmid=${encId}&quality=${quality}`;
+        const t0 = Date.now();
+        const base = getNeteaseKxwaBase(env);
+        const requestedQuality = preferFastCd ? "flac" : "hires";
+        const url = `${base}/?source=wy&songmid=${encId}&quality=${requestedQuality}`;
         const res = await fetchJsonWithStatus(url, timeout, { "user-agent": LX_MUSIC_UA }, { signal });
+        let firstLossy = null;
         if (res.ok && res.data?.code === 200) {
           const href = normalizeAudioHref(res.data?.url);
           if (isCleanUnencryptedAudio(res.data, href)) {
-            return { doc: buildDoc(href, res.data?.br), status: res.status, ms: res.ms };
+            const doc = buildDoc(href, res.data?.br);
+            if (doc._losslessCandidate) {
+              return { doc, status: res.status, ms: Date.now() - t0 };
+            }
+            firstLossy = doc;
           }
         }
-        return { doc: null, ms: res.ms, ...classifyJsonMirrorFailure(res) };
+        const fail = classifyJsonMirrorFailure(res);
+        if (requestedQuality === "hires" && (firstLossy || fail.catalogMiss)) {
+          const rem = timeout - (Date.now() - t0);
+          if (rem >= 350) {
+            const flacUrl = `${base}/?source=wy&songmid=${encId}&quality=flac`;
+            const resFlac = await fetchJsonWithStatus(flacUrl, rem, { "user-agent": LX_MUSIC_UA }, { signal });
+            if (resFlac.ok && resFlac.data?.code === 200) {
+              const href = normalizeAudioHref(resFlac.data?.url);
+              if (isCleanUnencryptedAudio(resFlac.data, href)) {
+                const flacDoc = buildDoc(href, resFlac.data?.br);
+                if (flacDoc._losslessCandidate) {
+                  return { doc: flacDoc, status: resFlac.status, ms: Date.now() - t0 };
+                }
+                if (!firstLossy || (Number(flacDoc.br) || 0) > (Number(firstLossy.br) || 0)) {
+                  firstLossy = flacDoc;
+                }
+              }
+            }
+          }
+        }
+        if (firstLossy) {
+          return { doc: firstLossy, status: res.status || 200, ms: Date.now() - t0 };
+        }
+        return { doc: null, ms: Date.now() - t0, ...fail };
       },
     },
     {

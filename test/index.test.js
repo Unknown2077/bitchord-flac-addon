@@ -13,6 +13,7 @@ import worker, {
   encodeId,
   estimateKbps,
   extractBilingualTitle,
+  extractLeakedPackagingAsides,
   getBenchmarkSnapshot,
   getMirrorSnapshot,
   getSourceScore,
@@ -23,6 +24,7 @@ import worker, {
   isSafeUpstreamUrl,
   isValidSourceRef,
   matchRoute,
+  parseBitrateKbps,
   parseFlacHeader,
   parseKuwoJson,
   parseQualityMode,
@@ -34,6 +36,8 @@ import worker, {
   resetMirrorMetrics,
   resetSourceMetrics,
   safeFetch,
+  stripLeakedPackagingWords,
+  stripPackagingAsides,
 } from "../src/index.js";
 
 function buildFlacHeader({ sampleRate = 96000, channels = 2, bitDepth = 24, totalSamples = 96000 * 180 }) {
@@ -164,11 +168,11 @@ test("validation, secret prefix, empty relevance, duration units, and HEAD enfor
   assert.equal(await headMan.text(), "");
 });
 
-test("v1.2.0 manifest ETag 304, unknown stream 404, and FLAC-first source ranking", async () => {
+test("v1.2.1 manifest ETag 304, unknown stream 404, and FLAC-first source ranking", async () => {
   resetSourceMetrics();
   const manRes = await worker.fetch(new Request("https://example.workers.dev/manifest.json"));
   const etag = manRes.headers.get("etag");
-  assert.equal(etag, '"v1.2.0"');
+  assert.equal(etag, '"v1.2.1"');
   const manJson = await manRes.json();
   assert.equal(manJson.name, "Lossless FLAC");
   const notMod = await worker.fetch(
@@ -309,7 +313,7 @@ test("E2E worker.fetch for OPTIONS, POST 405, /benchmark, and gd MP3 -> kw FLAC 
   const bench = await worker.fetch(new Request("https://example.workers.dev/benchmark"));
   assert.equal(bench.status, 200);
   const benchJson = await bench.json();
-  assert.equal(benchJson.version, "1.2.0");
+  assert.equal(benchJson.version, "1.2.1");
   assert.equal(benchJson.ranking.length, 3);
   assert.ok(Array.isArray(benchJson.mirrors?.gd) && benchJson.mirrors.gd.length === 5);
   assert.ok(Array.isArray(benchJson.mirrors?.kw) && benchJson.mirrors.kw.length === 3);
@@ -3254,6 +3258,219 @@ test("cross-script CJK artist bridge on Latin titles and acoustic/remix soft pen
     );
     const retry2Body = await retry2.json();
     assert.equal(retry2Body.tracks[0].artist, "XY from Kasou Dan");
+  } finally {
+    globalThis.fetch = origFetch;
+    resetSourceMetrics();
+  }
+});
+
+test("soundtrack packaging, multi-artist matching, scientific bitrates, 403 CDN eviction, hires->flac NetEase retry, and consensus drift", async () => {
+  resetSourceMetrics();
+
+  // 1. stripPackagingAsides & cleanSearchQuery strip soundtrack/from/packaging while preserving real takes & CJK.
+  assert.equal(
+    stripPackagingAsides("Good Life (Original Motion Picture Soundtrack)"),
+    "Good Life",
+  );
+  assert.equal(
+    stripPackagingAsides('Good Life (From "The Fate of the Furious: The Album")'),
+    "Good Life",
+  );
+  assert.equal(
+    cleanSearchQuery("Good Life (Original Motion Picture Soundtrack) G-Eazy & Kehlani"),
+    "Good Life G-Eazy Kehlani",
+  );
+  assert.equal(
+    stripPackagingAsides("Signal Pulse (Acoustic Version)"),
+    "Signal Pulse (Acoustic Version)",
+  );
+  assert.equal(
+    stripPackagingAsides("Signal Pulse (Club Remix)"),
+    "Signal Pulse (Club Remix)",
+  );
+  assert.equal(
+    stripPackagingAsides("Nocturne Echo (ノクターンエコー)"),
+    "Nocturne Echo (ノクターンエコー)",
+  );
+
+  // 2. Scientific notation & numeric bitrate parsing.
+  assert.equal(parseBitrateKbps("1.525274e+06"), 1525);
+  assert.equal(parseBitrateKbps("3.197814e+06"), 3198);
+  assert.equal(parseBitrateKbps(934470), 934);
+  assert.equal(parseBitrateKbps("320kbps"), 320);
+
+  // 3. Packaging-stripped targetTitle + order-independent/conjunction multi-artist scoring.
+  assert.equal(
+    relevanceScore(
+      { title: "Good Life", artist: "G-Eazy, Kehlani" },
+      "Good Life (Original Motion Picture Soundtrack)",
+      "G-Eazy & Kehlani",
+      "good life g-eazy",
+    ),
+    100,
+  );
+  assert.equal(
+    relevanceScore(
+      { title: "Good Life", artist: "Kehlani, G-Eazy" },
+      "Good Life (Original Motion Picture Soundtrack)",
+      "G-Eazy & Kehlani",
+      "good life g-eazy",
+    ),
+    100,
+  );
+  assert.equal(
+    relevanceScore(
+      { title: "Good Life", artist: "G-Eazy, Kehlani" },
+      "Good Life",
+      "G-Eazy and Kehlani",
+      "good life g-eazy",
+    ),
+    100,
+  );
+
+  // 4. Consensus duration drift tie-breaks same-source soundtrack compilation (216s) below studio album (214s),
+  //    and non-dotted requested artist aligns dotted-initials catalog credit.
+  const driftRanked = rankAndFilterTracks(
+    [
+      { id: encodeId({ s: "gd", i: "gd-ost-216", d: 216 }), title: "All The Things She Said", artist: "t.A.T.u.", album: "Movie OST", duration: 216, format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
+      { id: encodeId({ s: "gd", i: "gd-alb-214", d: 214 }), title: "All The Things She Said", artist: "t.A.T.u.", album: "200 KM/H", duration: 214, format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
+      { id: encodeId({ s: "kw", i: "kw-alb-213", d: 213 }), title: "All The Things She Said", artist: "t.A.T.u.", album: "200 KM/H", duration: 213, format: "flac", _source: "kw", _tier: 2, _kbps: 988 },
+      { id: encodeId({ s: "kg", i: "kg-alb-213", d: 213 }), title: "All The Things She Said", artist: "t.A.T.u.", album: "200 KM/H", duration: 213, format: "flac", _source: "kg", _tier: 2, _kbps: 988 },
+    ],
+    { q: "all the things she said t.a.t.u.", title: "All The Things She Said", artist: "t.A.T.u." },
+  );
+  assert.equal(decodeId(driftRanked[0].id).i, "gd-alb-214");
+  assert.equal(driftRanked[0].artist, "t.A.T.u.");
+
+  const plainTatuRanked = rankAndFilterTracks(
+    [
+      { id: encodeId({ s: "gd", i: "gd-alb-214", d: 214 }), title: "All The Things She Said", artist: "t.A.T.u.", album: "200 KM/H", duration: 214, format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
+    ],
+    { q: "all the things she said tatu", title: "All The Things She Said", artist: "tATu" },
+  );
+  assert.equal(plainTatuRanked[0].artist, "tATu");
+
+  // 4b. Client-leaked packaging version/part tokens (e.g. BitChord sending q="good life version g-eazy"
+  //     for "Good Life (The Fate of the Furious Soundtrack Version)") are cleaned from the query and the
+  //     packaging aside is preserved on exact-matching studio rows so TrackMatcher version checks pass.
+  assert.deepEqual(
+    extractLeakedPackagingAsides("Good Life (The Fate of the Furious Soundtrack Version)"),
+    { asides: ["(The Fate of the Furious Soundtrack Version)"], leakedWords: ["version"] },
+  );
+  assert.deepEqual(
+    extractLeakedPackagingAsides("Good Life (Album Version)"),
+    { asides: [], leakedWords: [] },
+  );
+  assert.deepEqual(
+    extractLeakedPackagingAsides("Good Life (Acoustic Version)"),
+    { asides: [], leakedWords: [] },
+  );
+  assert.equal(
+    stripLeakedPackagingWords(
+      "good life version g-eazy",
+      "Good Life (The Fate of the Furious Soundtrack Version)",
+      "G-Eazy, Kehlani",
+    ),
+    "good life g-eazy",
+  );
+  assert.equal(
+    stripLeakedPackagingWords(
+      "part of me version katy perry",
+      'Part of Me (From "Film: Part Two" Soundtrack Version)',
+      "Katy Perry",
+    ),
+    "part of me katy perry",
+  );
+  const soundtrackVersionRanked = rankAndFilterTracks(
+    [
+      { id: encodeId({ s: "gd", i: "gd-gl", d: 226 }), title: "Good Life", artist: "G-Eazy, Kehlani", album: "Good Life", duration: 226, format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
+      { id: encodeId({ s: "gd", i: "gd-or", d: 253 }), title: "Good Life", artist: "OneRepublic", album: "Waking Up", duration: 253, format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
+      { id: encodeId({ s: "gd", i: "gd-vib", d: 210 }), title: "Good Life VERSION", artist: "Vibronics", album: "UK Dubumentary 4", duration: 210, format: "flac", _source: "gd", _tier: 2, _kbps: 1000 },
+    ],
+    {
+      q: "good life g-eazy",
+      title: "Good Life (The Fate of the Furious Soundtrack Version)",
+      artist: "G-Eazy, Kehlani",
+    },
+  );
+  assert.equal(soundtrackVersionRanked[0].title, "Good Life (The Fate of the Furious Soundtrack Version)");
+  assert.equal(soundtrackVersionRanked[0].artist, "G-Eazy, Kehlani");
+  assert.equal(soundtrackVersionRanked.find((t) => t.artist === "OneRepublic")?.title, "Good Life");
+  assert.equal(soundtrackVersionRanked.find((t) => t.artist === "Vibronics")?.title, "Good Life VERSION");
+
+  // 5. Expired/forbidden 403 FLAC CDN URL must NOT return unverified rank-3 FLAC; fails over cleanly to fb and evicts cache.
+  //    NetEase kxwa hires->flac retry recovers 16-bit FLAC when hires downgrades to MP3.
+  const origFetch = globalThis.fetch;
+  try {
+    const flac16 = buildFlacHeader({ sampleRate: 44100, channels: 2, bitDepth: 16, totalSamples: 44100 * 214 });
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("yy.kxwa.top/lx/api/?source=wy&songmid=expired-403")) {
+        return new Response(
+          JSON.stringify({ code: 200, url: "https://m701.music.126.net/expired/track.flac", br: 980 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u === "https://m701.music.126.net/expired/track.flac") {
+        return new Response("Forbidden", { status: 403 });
+      }
+      if (u.includes("yy.kxwa.top/lx/api/?source=kw&songmid=kw-good-214")) {
+        return new Response(
+          JSON.stringify({ code: 200, url: "https://bd-lv.kuwo.cn/good/214.flac", br: 980 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u === "https://bd-lv.kuwo.cn/good/214.flac") {
+        return new Response(flac16, {
+          status: 206,
+          headers: { "content-type": "audio/flac", "content-range": "bytes 0-25/26000000" },
+        });
+      }
+      if (u.includes("yy.kxwa.top/lx/api/?source=wy&songmid=ne-hires-downgrade&quality=hires")) {
+        return new Response(
+          JSON.stringify({ code: 200, url: "https://m701.music.126.net/down/320.mp3", br: 320 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("yy.kxwa.top/lx/api/?source=wy&songmid=ne-hires-downgrade&quality=flac")) {
+        return new Response(
+          JSON.stringify({ code: 200, url: "https://m701.music.126.net/down/16bit.flac", br: "1.05e+06" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u === "https://m701.music.126.net/down/16bit.flac") {
+        return new Response(flac16, {
+          status: 206,
+          headers: { "content-type": "audio/flac", "content-range": "bytes 0-25/26000000" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    const expiredId = encodeId({
+      s: "gd",
+      i: "expired-403",
+      d: 214,
+      fb: [{ s: "kw", i: "kw-good-214", d: 214 }],
+    });
+    const failoverRes = await worker.fetch(new Request(`https://example.workers.dev/stream/${expiredId}?quality=lossless`));
+    assert.equal(failoverRes.status, 200);
+    const failoverJson = await failoverRes.json();
+    assert.equal(failoverJson.url, "https://bd-lv.kuwo.cn/good/214.flac");
+    assert.equal(isCircuitOpen("gd"), false);
+
+    // Without fb, dead 403 URL must return 404 (never serve 403 URL as unverified FLAC).
+    const deadOnlyId = encodeId({ s: "gd", i: "expired-403", d: 214 });
+    const deadOnlyRes = await worker.fetch(new Request(`https://example.workers.dev/stream/${deadOnlyId}?quality=lossless`));
+    assert.equal(deadOnlyRes.status, 404);
+
+    // NetEase hires->flac retry on kxwa recovers 16-bit FLAC when hires returns MP3.
+    const hiresRetryId = encodeId({ s: "gd", i: "ne-hires-downgrade", d: 214 });
+    const hiresRetryRes = await worker.fetch(new Request(`https://example.workers.dev/stream/${hiresRetryId}?quality=hires`));
+    assert.equal(hiresRetryRes.status, 200);
+    const hiresRetryJson = await hiresRetryRes.json();
+    assert.equal(hiresRetryJson.url, "https://m701.music.126.net/down/16bit.flac");
+    assert.equal(hiresRetryJson.codec, "flac");
   } finally {
     globalThis.fetch = origFetch;
     resetSourceMetrics();

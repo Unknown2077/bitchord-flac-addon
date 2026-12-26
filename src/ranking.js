@@ -10,9 +10,30 @@ import {
   TITLE_SEPARATOR_RE,
 } from "./config.js";
 import { getSourceScore } from "./metrics.js";
-import { decodeId, encodeId, isValidSourceRef, normalizeText, primaryArtist, tokenize } from "./utils.js";
+import {
+  decodeId,
+  encodeId,
+  extractLeakedPackagingAsides,
+  isValidSourceRef,
+  normalizeText,
+  primaryArtist,
+  stripPackagingAsides,
+  tokenize,
+} from "./utils.js";
 
-function scoreArtistMatch(trackArtist, primTrackArtist, candidateArtist) {
+const ARTIST_PART_SPLIT_RE = /\s*(?:,|&|\/|、|\b(?:and|feat\.?|ft\.?|featuring|with|x)\b)\s*/i;
+const DOTTED_INITIALS_RE = /(?:^|[^\p{L}\p{N}])[\p{L}\p{N}](?:\.[\p{L}\p{N}])+\.?(?=$|[^\p{L}\p{N}])/u;
+
+function splitArtistParts(raw) {
+  const parts = [];
+  for (const part of String(raw || "").split(ARTIST_PART_SPLIT_RE)) {
+    const norm = normalizeText(part);
+    if (norm) parts.push(norm);
+  }
+  return parts;
+}
+
+function scoreArtistMatch(trackArtist, primTrackArtist, candidateArtist, rawTrackArtist = "") {
   const normArtist = normalizeText(candidateArtist);
   if (!normArtist || !trackArtist) return 0;
   const normCompact = normArtist.replace(/\s+/g, "");
@@ -24,6 +45,25 @@ function scoreArtistMatch(trackArtist, primTrackArtist, candidateArtist) {
     (normCompact.length >= 4 && (trackCompact === normCompact || primCompact === normCompact))
   ) {
     return 40;
+  }
+  const candParts = splitArtistParts(candidateArtist);
+  const trackParts = splitArtistParts(rawTrackArtist || trackArtist);
+  if (candParts.length > 0 && trackParts.length > 0) {
+    const trackSet = new Set(trackParts);
+    const trackCompactSet = new Set(trackParts.map((p) => p.replace(/\s+/g, "")).filter((p) => p.length >= 4));
+    const matched = candParts.filter((p) => {
+      const pc = p.replace(/\s+/g, "");
+      return trackSet.has(p) || (pc.length >= 4 && trackCompactSet.has(pc));
+    }).length;
+    if (matched === candParts.length && candParts.length === trackParts.length) {
+      return 40;
+    }
+    if (matched === candParts.length) {
+      return 36;
+    }
+    if (matched > 0) {
+      return 28;
+    }
   }
   if (
     trackArtist.includes(normArtist) ||
@@ -46,7 +86,7 @@ export function relevanceScore(track, targetTitle, targetArtist, rawQuery, altAr
   let score = 0;
 
   if (targetTitle) {
-    const normTitle = normalizeText(targetTitle);
+    const normTitle = normalizeText(stripPackagingAsides(targetTitle));
     if (normTitle && trackTitle) {
       if (trackTitle === normTitle) score += 60;
       else if (trackTitle.includes(normTitle) || normTitle.includes(trackTitle)) score += 40;
@@ -60,8 +100,8 @@ export function relevanceScore(track, targetTitle, targetArtist, rawQuery, altAr
 
   if (targetArtist || altArtist) {
     const primTrackArtist = primaryArtist(track.artist);
-    const primaryScore = targetArtist ? scoreArtistMatch(trackArtist, primTrackArtist, targetArtist) : 0;
-    const altScore = altArtist ? scoreArtistMatch(trackArtist, primTrackArtist, altArtist) : 0;
+    const primaryScore = targetArtist ? scoreArtistMatch(trackArtist, primTrackArtist, targetArtist, track.artist) : 0;
+    const altScore = altArtist ? scoreArtistMatch(trackArtist, primTrackArtist, altArtist, track.artist) : 0;
     score += Math.max(primaryScore, altScore);
   }
 
@@ -215,18 +255,25 @@ export function rankAndFilterTracks(
 
   const hasQueryFilter = Boolean(title || artist || tokenize(q).length);
   const scored = dedupedList
-    .map(({ track, normTitle, primArtist }) => {
+    .map(({ track, normTitle, primArtist, hasPenalty }) => {
       const keyBase = normTitle ? `${normTitle}|${primArtist}` : "";
       const artworkURL = track.artworkURL || (keyBase ? artByKey.get(keyBase) : undefined);
       const duration = track.duration || (keyBase ? durByKey.get(keyBase) : undefined);
       const rawDuration = track.duration || 0;
       let corroboratedSources = 1;
+      let corroboratedDrift = Infinity;
       if (keyBase) {
         const matchedSources = new Set(track._source ? [track._source] : []);
         for (const entry of sourcesBySong.get(keyBase) ?? []) {
           if (rawDuration > 0) {
-            if (entry.duration > 0 && Math.abs(rawDuration - entry.duration) <= MAX_FALLBACK_DURATION_DRIFT_SEC) {
-              matchedSources.add(entry.source);
+            if (entry.duration > 0) {
+              const drift = Math.abs(rawDuration - entry.duration);
+              if (drift <= MAX_FALLBACK_DURATION_DRIFT_SEC) {
+                matchedSources.add(entry.source);
+                if (entry.source !== track._source && drift < corroboratedDrift) {
+                  corroboratedDrift = drift;
+                }
+              }
             }
           } else {
             matchedSources.add(entry.source);
@@ -268,10 +315,12 @@ export function rankAndFilterTracks(
         track: enriched,
         normTitle,
         primArtist,
+        hasPenalty,
         rel,
         relBand,
         speedMs,
         corroboratedSources,
+        corroboratedDrift,
         isNonFlac,
         isLossyFallback,
         missingDuration,
@@ -295,7 +344,9 @@ export function rankAndFilterTracks(
         ? (a.track._kbps || Infinity) - (b.track._kbps || Infinity)
         : (b.track._kbps || 0) - (a.track._kbps || 0);
     }
-    return b.rel - a.rel;
+    if (b.rel !== a.rel) return b.rel - a.rel;
+    if (a.corroboratedDrift !== b.corroboratedDrift) return a.corroboratedDrift - b.corroboratedDrift;
+    return 0;
   });
 
   const fallbacksBySong = new Map();
@@ -316,8 +367,49 @@ export function rankAndFilterTracks(
     fallbacksBySong.set(songKey, list);
   }
 
-  return scored.slice(0, MAX_SEARCH_RESULTS).map(({ track, normTitle, primArtist }) => {
+  const plainRequestedArtist =
+    artist && !artist.includes(".") ? { raw: artist.trim(), norm: normalizeText(artist) } : null;
+  const strippedTargetTitle = title ? stripPackagingAsides(title) : "";
+  const strippedTargetNorm = strippedTargetTitle ? normalizeText(strippedTargetTitle) : "";
+  const { asides: leakedPackagingAsides, leakedWords: leakedPackagingWords } = title
+    ? extractLeakedPackagingAsides(title)
+    : { asides: [], leakedWords: [] };
+
+  return scored.slice(0, MAX_SEARCH_RESULTS).map(({ track, normTitle, primArtist, hasPenalty }) => {
     const { _source, _tier, _kbps, ...wireTrack } = track;
+    if (
+      plainRequestedArtist &&
+      wireTrack.artist &&
+      DOTTED_INITIALS_RE.test(wireTrack.artist) &&
+      normalizeText(wireTrack.artist) === plainRequestedArtist.norm
+    ) {
+      wireTrack.artist = plainRequestedArtist.raw;
+    }
+    if (
+      leakedPackagingAsides.length > 0 &&
+      !hasPenalty &&
+      strippedTargetNorm &&
+      normTitle === strippedTargetNorm &&
+      wireTrack.title
+    ) {
+      const artistOk =
+        !artist ||
+        scoreArtistMatch(
+          normalizeText(wireTrack.artist),
+          primaryArtist(wireTrack.artist),
+          artist,
+          wireTrack.artist,
+        ) >= 28;
+      const trackHasLeakedAside =
+        /[(\[（【][^()\[\]（）【】]*[)\]）】]/.test(wireTrack.title) &&
+        leakedPackagingWords.every((word) => new RegExp(`\\b${word}\\b`, "i").test(wireTrack.title));
+      const trackHasBareLeakedWord = leakedPackagingWords.some((word) =>
+        new RegExp(`\\b${word}\\b`, "i").test(stripPackagingAsides(wireTrack.title)),
+      );
+      if (artistOk && !trackHasLeakedAside && !trackHasBareLeakedWord) {
+        wireTrack.title = `${wireTrack.title} ${leakedPackagingAsides.join(" ")}`;
+      }
+    }
     if (wireTrack.id && normTitle) {
       const dec = decodeId(wireTrack.id);
       if (isValidSourceRef(dec)) {

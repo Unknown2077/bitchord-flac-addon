@@ -1,4 +1,5 @@
 import {
+  BROWSER_UA,
   DIRECT_PROBE_VERSION,
   HIRES_KBPS_THRESHOLD,
   MAX_VERIFIED_DURATION_DRIFT_SEC,
@@ -161,7 +162,7 @@ export async function probeMedia(mediaUrl, { timeoutMs = 3500, durationSec = 0, 
   }
   try {
     const res = await safeFetch(mediaUrl, {
-      headers: { range: `bytes=0-${rangeBytes}` },
+      headers: { range: `bytes=0-${rangeBytes}`, "user-agent": BROWSER_UA },
       signal: AbortSignal.timeout(timeoutMs),
     });
 
@@ -169,7 +170,7 @@ export async function probeMedia(mediaUrl, { timeoutMs = 3500, durationSec = 0, 
       await res.body?.cancel().catch(() => {});
       return { status: "rate_limited", ms: Date.now() - t0 };
     }
-    if (res.status === 404 || res.status === 410) {
+    if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) {
       await res.body?.cancel().catch(() => {});
       return { status: "not_found", ms: Date.now() - t0 };
     }
@@ -195,7 +196,7 @@ export async function probeMedia(mediaUrl, { timeoutMs = 3500, durationSec = 0, 
     if (id3Offset > 0 && id3Offset + 26 > bytes.length && (totalBytes === 0 || id3Offset + 22 <= totalBytes)) {
       try {
         const flacRes = await safeFetch(mediaUrl, {
-          headers: { range: `bytes=${id3Offset}-${id3Offset + 25}` },
+          headers: { range: `bytes=${id3Offset}-${id3Offset + 25}`, "user-agent": BROWSER_UA },
           signal: AbortSignal.timeout(Math.min(timeoutMs, 2200)),
         });
         if (flacRes.status === 429) {
@@ -263,7 +264,7 @@ export async function probeMedia(mediaUrl, { timeoutMs = 3500, durationSec = 0, 
           const tailCap = 32768;
           const tailStart = Math.max(0, totalBytes - tailCap);
           const tailRes = await safeFetch(mediaUrl, {
-            headers: { range: `bytes=${tailStart}-${totalBytes - 1}` },
+            headers: { range: `bytes=${tailStart}-${totalBytes - 1}`, "user-agent": BROWSER_UA },
             signal: AbortSignal.timeout(Math.min(timeoutMs, 2200)),
           });
           if (tailRes.status === 429) {

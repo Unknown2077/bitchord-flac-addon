@@ -43,7 +43,7 @@ export async function searchKugou(q, ctx = null, { ignoreCircuit = false, env = 
   const base = getKugouSearchUrl(env);
   const sep = base.includes("?") ? "&" : "?";
   // Kugou mobile search requires %20-encoded spaces (URLSearchParams '+' breaks matching).
-  const url = `${base}${sep}format=json&keyword=${encodeURIComponent(q)}&page=1&pagesize=6`;
+  const url = `${base}${sep}format=json&keyword=${encodeURIComponent(q)}&page=1&pagesize=10`;
   const res = await fetchJsonWithStatus(url, 3200, { "user-agent": BROWSER_UA });
   const apiOk = res.data?.status === 1 || (res.data?.status === undefined && !Number(res.data?.errcode));
   const rows = res.ok && apiOk && Array.isArray(res.data?.data?.info) ? res.data.data.info : null;
