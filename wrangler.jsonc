@@ -5,5 +5,8 @@
   "workers_dev": true,
   "placement": {
     "mode": "smart"
+  },
+  "observability": {
+    "enabled": true
   }
 }

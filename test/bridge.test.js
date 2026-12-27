@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import worker, {
+  MANIFEST,
+  cached,
   cachedSwr,
   cleanKugouArtist,
   cleanKuwoArtist,
@@ -17,6 +19,7 @@ import worker, {
   getBenchmarkSnapshot,
   getMirrorSnapshot,
   getSourceScore,
+  hydrateSourceMetrics,
   isCircuitOpen,
   isEdgeCacheAvailable,
   isMirrorCoolingDown,

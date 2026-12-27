@@ -1,4 +1,4 @@
-import { MAX_CACHE_ENTRIES, TTL_GD_URL_MS, TTL_SEARCH_STALE_MS } from "./config.js";
+import { MAX_CACHE_ENTRIES, TTL_GD_URL_MS, TTL_SEARCH_STALE_MS, consumeSubrequest } from "./config.js";
 
 const memoryCache = new Map();
 
@@ -36,8 +36,9 @@ function edgeCacheUrl(key) {
   return `https://addon-cache.internal/${encodeURIComponent(key)}`;
 }
 
-export async function getEdgeCache(key) {
+export async function getEdgeCache(key, ctx = null) {
   if (typeof caches === "undefined" || !caches.default) return undefined;
+  consumeSubrequest(ctx);
   try {
     const res = await caches.default.match(edgeCacheUrl(key));
     if (!res) return undefined;
@@ -49,6 +50,7 @@ export async function getEdgeCache(key) {
 
 export function putEdgeCache(key, value, ttlMs, ctx) {
   if (typeof caches === "undefined" || !caches.default) return;
+  consumeSubrequest(ctx);
   const maxAge = Math.max(1, Math.floor(ttlMs / 1000));
   const req = edgeCacheUrl(key);
   const res = new Response(JSON.stringify(value), {
@@ -65,6 +67,7 @@ export function putEdgeCache(key, value, ttlMs, ctx) {
 
 export function deleteEdgeCache(key, ctx) {
   if (typeof caches === "undefined" || !caches.default) return;
+  consumeSubrequest(ctx);
   const del = caches.default.delete(edgeCacheUrl(key)).catch(() => {});
   if (ctx && typeof ctx.waitUntil === "function") {
     ctx.waitUntil(del);
@@ -80,31 +83,47 @@ export async function cached(
   const l1 = getL1(key);
   if (l1 !== undefined) return l1;
 
-  if (edgeCacheEnabled) {
-    const rawL2 = await getEdgeCache(key);
-    if (rawL2 !== undefined) {
-      if (rawL2 && typeof rawL2 === "object" && "__v" in rawL2 && typeof rawL2.__exp === "number") {
-        const remaining = rawL2.__exp - Date.now();
-        if (remaining > 0) {
-          setL1(key, rawL2.__v, remaining);
-          return rawL2.__v;
-        }
-      } else {
-        setL1(key, rawL2, ttlMs);
-        return rawL2;
-      }
-    }
+  // Per-request singleflight only (never share active I/O Promises across requests in Cloudflare workerd).
+  const flightMap = ctx?.inFlight instanceof Map ? ctx.inFlight : null;
+  const flightKey = `c:${edgeCacheEnabled ? "1" : "0"}:${key}`;
+  if (flightMap?.has(flightKey)) {
+    return flightMap.get(flightKey);
   }
 
-  const value = await load();
-  if (shouldCache(value)) {
-    const exp = Date.now() + ttlMs;
-    setL1(key, value, ttlMs);
+  const work = (async () => {
     if (edgeCacheEnabled) {
-      putEdgeCache(key, { __v: value, __exp: exp }, ttlMs, ctx);
+      const rawL2 = await getEdgeCache(key, ctx);
+      if (rawL2 !== undefined) {
+        if (rawL2 && typeof rawL2 === "object" && "__v" in rawL2 && typeof rawL2.__exp === "number") {
+          const remaining = rawL2.__exp - Date.now();
+          if (remaining > 0) {
+            setL1(key, rawL2.__v, remaining);
+            return rawL2.__v;
+          }
+        } else {
+          setL1(key, rawL2, ttlMs);
+          return rawL2;
+        }
+      }
     }
+
+    const value = await load();
+    if (shouldCache(value)) {
+      const exp = Date.now() + ttlMs;
+      setL1(key, value, ttlMs);
+      if (edgeCacheEnabled) {
+        putEdgeCache(key, { __v: value, __exp: exp }, ttlMs, ctx);
+      }
+    }
+    return value;
+  })();
+
+  if (flightMap) flightMap.set(flightKey, work);
+  try {
+    return await work;
+  } finally {
+    if (flightMap && flightMap.get(flightKey) === work) flightMap.delete(flightKey);
   }
-  return value;
 }
 
 export async function cachedSwr(
@@ -115,23 +134,34 @@ export async function cachedSwr(
   { ctx, shouldCache = (v) => v != null, now = Date.now, edgeCacheEnabled = true } = {},
 ) {
   const l1Env = getL1(key);
-  const envelope = l1Env !== undefined ? l1Env : edgeCacheEnabled ? await getEdgeCache(key) : undefined;
+  const envelope = l1Env !== undefined ? l1Env : edgeCacheEnabled ? await getEdgeCache(key, ctx) : undefined;
   const t = now();
+  const flightMap = ctx?.inFlight instanceof Map ? ctx.inFlight : null;
 
-  const refresh = async () => {
-    const startedAt = now();
-    const value = await load();
-    if (shouldCache(value)) {
-      const existing = getL1(key);
-      if (!existing || typeof existing.at !== "number" || existing.at <= startedAt || !existing.backfill) {
-        const freshEnv = { v: value, at: now() };
-        setL1(key, freshEnv, staleMs);
-        if (edgeCacheEnabled) {
-          putEdgeCache(key, freshEnv, staleMs, ctx);
+  const refresh = () => {
+    const flightKey = `swr:${edgeCacheEnabled ? "1" : "0"}:${key}`;
+    if (flightMap?.has(flightKey)) {
+      return flightMap.get(flightKey);
+    }
+    const work = (async () => {
+      const startedAt = now();
+      const value = await load();
+      if (shouldCache(value)) {
+        const existing = getL1(key);
+        if (!existing || typeof existing.at !== "number" || existing.at <= startedAt || !existing.backfill) {
+          const freshEnv = { v: value, at: now() };
+          setL1(key, freshEnv, staleMs);
+          if (edgeCacheEnabled) {
+            putEdgeCache(key, freshEnv, staleMs, ctx);
+          }
         }
       }
-    }
-    return value;
+      return value;
+    })();
+    if (flightMap) flightMap.set(flightKey, work);
+    return work.finally(() => {
+      if (flightMap && flightMap.get(flightKey) === work) flightMap.delete(flightKey);
+    });
   };
 
   if (envelope && typeof envelope === "object" && "v" in envelope && typeof envelope.at === "number") {
@@ -151,19 +181,56 @@ export async function cachedSwr(
   return refresh();
 }
 
+export function directDocCacheKey(source, id, preferFastCd = false) {
+  return `${source}-stream:${preferFastCd ? "cd" : "hr"}:${encodeURIComponent(id)}`;
+}
+
+export function setCachedDirectDoc(source, id, value, ctx, { preferFastCd = false, edgeCacheEnabled = true } = {}) {
+  if (!value?.url) return;
+  const key = directDocCacheKey(source, id, preferFastCd);
+  const exp = Date.now() + TTL_GD_URL_MS;
+  setL1(key, value, TTL_GD_URL_MS);
+  if (edgeCacheEnabled) {
+    putEdgeCache(key, { __v: value, __exp: exp }, TTL_GD_URL_MS, ctx);
+  }
+}
+
 export async function getCachedDirectDoc(
   source,
   id,
   ctx,
   resolver,
-  { preferFastCd = false, hasFallback = false, prewarm = false, edgeCacheEnabled = true, env = null } = {},
+  {
+    preferFastCd = false,
+    hasFallback = false,
+    prewarm = false,
+    edgeCacheEnabled = true,
+    env = null,
+    excludeMirrors = null,
+    bypassCache = false,
+    signal = null,
+  } = {},
 ) {
-  const key = `${source}-stream:${preferFastCd ? "cd" : "hr"}:${encodeURIComponent(id)}`;
-  return cached(key, TTL_GD_URL_MS, () => resolver(id, { preferFastCd, hasFallback, prewarm, ctx, env }), {
-    ctx,
-    edgeCacheEnabled,
-    shouldCache: (v) => Boolean(v?.url),
-  });
+  if (bypassCache || (Array.isArray(excludeMirrors) && excludeMirrors.length > 0)) {
+    const fresh = await resolver(id, { preferFastCd, hasFallback, prewarm, ctx, env, excludeMirrors, signal });
+    return fresh ? { ...fresh, _fromCache: false } : fresh;
+  }
+  const key = directDocCacheKey(source, id, preferFastCd);
+  let fromCache = true;
+  const doc = await cached(
+    key,
+    TTL_GD_URL_MS,
+    () => {
+      fromCache = false;
+      return resolver(id, { preferFastCd, hasFallback, prewarm, ctx, env, signal });
+    },
+    {
+      ctx,
+      edgeCacheEnabled,
+      shouldCache: (v) => Boolean(v?.url),
+    },
+  );
+  return doc ? { ...doc, _fromCache: fromCache } : doc;
 }
 
 export function writeSearchBackfillCache(searchCacheKey, emptyCacheKey, tracks, edgeCacheEnabled, ctx) {

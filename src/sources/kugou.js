@@ -3,6 +3,7 @@ import {
   HIRES_KBPS_THRESHOLD,
   HQ_LOSSY_FORMAT_RE,
   LX_MUSIC_UA,
+  consumeSubrequest,
 } from "../config.js";
 import { getCachedDirectDoc } from "../cache.js";
 import { isCircuitOpen, recordSourceLatency } from "../metrics.js";
@@ -12,6 +13,7 @@ import {
   durationSeconds,
   encodeId,
   estimateKbps,
+  getKugouBackupBase,
   getKugouKxwaBase,
   getKugouSearchUrl,
   isCleanUnencryptedAudio,
@@ -44,6 +46,7 @@ export async function searchKugou(q, ctx = null, { ignoreCircuit = false, env = 
   const sep = base.includes("?") ? "&" : "?";
   // Kugou mobile search requires %20-encoded spaces (URLSearchParams '+' breaks matching).
   const url = `${base}${sep}format=json&keyword=${encodeURIComponent(q)}&page=1&pagesize=10`;
+  consumeSubrequest(ctx);
   const res = await fetchJsonWithStatus(url, 3200, { "user-agent": BROWSER_UA });
   const apiOk = res.data?.status === 1 || (res.data?.status === undefined && !Number(res.data?.errcode));
   const rows = res.ok && apiOk && Array.isArray(res.data?.data?.info) ? res.data.data.info : null;
@@ -89,7 +92,7 @@ export async function searchKugou(q, ctx = null, { ignoreCircuit = false, env = 
 
 async function resolveKugou(
   id,
-  { preferFastCd = false, hasFallback = false, prewarm = false, ctx = null, env = null } = {},
+  { preferFastCd = false, hasFallback = false, prewarm = false, excludeMirrors = null, signal = null, ctx = null, env = null } = {},
 ) {
   const encId = encodeURIComponent(id);
   const totalBudgetMs = prewarm ? 2800 : hasFallback ? 3600 : 5200;
@@ -112,53 +115,59 @@ async function resolveKugou(
     };
   };
 
-  const mirrors = [
-    {
-      name: "kxwa",
-      timeoutMs: hasFallback ? 2600 : 3600,
-      run: async (timeout, signal) => {
-        const t0 = Date.now();
-        const base = getKugouKxwaBase(env);
-        const requestedQuality = preferFastCd ? "flac" : "hires";
-        const firstUrl = `${base}/?source=kg&songmid=${encId}&quality=${requestedQuality}`;
-        const res = await fetchJsonWithStatus(
-          firstUrl,
-          Math.min(timeout, 2400),
-          { "user-agent": LX_MUSIC_UA },
-          { signal },
-        );
-        const doc = extractCleanFlac(res);
-        if (doc) {
-          return { doc, status: res.status, ms: Date.now() - t0 };
-        }
-        const fail = classifyJsonMirrorFailure(res);
-        // kxwa silently downgrades Kugou quality=hires to 128k MP3 when only 16-bit FLAC exists; retry quality=flac on catalog misses only.
-        if (requestedQuality === "hires" && fail.catalogMiss) {
-          const rem = timeout - (Date.now() - t0);
-          if (rem >= 350) {
-            const flacUrl = `${base}/?source=kg&songmid=${encId}&quality=flac`;
-            const resFlac = await fetchJsonWithStatus(
-              flacUrl,
-              Math.min(rem, 2200),
-              { "user-agent": LX_MUSIC_UA },
-              { signal },
-            );
-            const flacDoc = extractCleanFlac(resFlac);
-            if (flacDoc) {
-              return { doc: flacDoc, status: resFlac.status, ms: Date.now() - t0 };
-            }
-            return { doc: null, ms: Date.now() - t0, ...classifyJsonMirrorFailure(resFlac) };
+  const makeKxwaMirror = (name, base) => ({
+    name,
+    timeoutMs: hasFallback ? 2600 : 3600,
+    run: async (timeout, signal) => {
+      const t0 = Date.now();
+      const requestedQuality = preferFastCd ? "flac" : "hires";
+      const firstUrl = `${base}/?source=kg&songmid=${encId}&quality=${requestedQuality}`;
+      const res = await fetchJsonWithStatus(
+        firstUrl,
+        Math.min(timeout, 2400),
+        { "user-agent": LX_MUSIC_UA },
+        { signal },
+      );
+      const doc = extractCleanFlac(res);
+      if (doc) {
+        return { doc, status: res.status, ms: Date.now() - t0 };
+      }
+      const fail = classifyJsonMirrorFailure(res);
+      // kxwa silently downgrades Kugou quality=hires to 128k MP3 when only 16-bit FLAC exists; retry quality=flac on catalog misses only.
+      if (requestedQuality === "hires" && fail.catalogMiss) {
+        const rem = timeout - (Date.now() - t0);
+        if (rem >= 350) {
+          const flacUrl = `${base}/?source=kg&songmid=${encId}&quality=flac`;
+          consumeSubrequest(ctx);
+          const resFlac = await fetchJsonWithStatus(
+            flacUrl,
+            Math.min(rem, 2200),
+            { "user-agent": LX_MUSIC_UA },
+            { signal },
+          );
+          const flacDoc = extractCleanFlac(resFlac);
+          if (flacDoc) {
+            return { doc: flacDoc, status: resFlac.status, ms: Date.now() - t0 };
           }
+          return { doc: null, ms: Date.now() - t0, ...classifyJsonMirrorFailure(resFlac) };
         }
-        return { doc: null, ms: Date.now() - t0, ...fail };
-      },
+      }
+      return { doc: null, ms: Date.now() - t0, ...fail };
     },
-  ];
+  });
+
+  const mirrors = [makeKxwaMirror("kxwa", getKugouKxwaBase(env))];
+  const backupBase = getKugouBackupBase(env);
+  if (backupBase) {
+    mirrors.push(makeKxwaMirror("kxwa-backup", backupBase));
+  }
 
   return runMirrorPool("kg", mirrors, {
     totalBudgetMs,
     maxMirrors: prewarm ? 1 : 0,
     allowLastResort: !prewarm,
+    excludeMirrors,
+    parentSignal: signal,
     ctx,
   });
 }

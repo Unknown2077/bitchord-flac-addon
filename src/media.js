@@ -7,9 +7,10 @@ import {
   MIN_LOSSLESS_M4A_KBPS,
   SAFE_AUDIO_CT_RE,
   TTL_GD_URL_MS,
+  consumeSubrequest,
   json,
 } from "./config.js";
-import { cached, deleteEdgeCache, deleteL1 } from "./cache.js";
+import { cached, deleteEdgeCache, deleteL1, directDocCacheKey } from "./cache.js";
 import { recordSourceLatency } from "./metrics.js";
 import { readCappedBytes, safeFetch } from "./net.js";
 import { estimateKbps, isSafeUpstreamUrl, probeUrlFingerprint } from "./utils.js";
@@ -155,15 +156,28 @@ function parseTotalLength(contentRange, contentLength) {
   return Number.isFinite(len) && len > 0 ? len : 0;
 }
 
-export async function probeMedia(mediaUrl, { timeoutMs = 3500, durationSec = 0, rangeBytes = 4095 } = {}) {
+function combinedSignal(timeoutMs, parentSignal) {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!parentSignal) return timeoutSignal;
+  if (typeof AbortSignal.any === "function") {
+    return AbortSignal.any([timeoutSignal, parentSignal]);
+  }
+  return parentSignal.aborted ? parentSignal : timeoutSignal;
+}
+
+export async function probeMedia(
+  mediaUrl,
+  { timeoutMs = 3500, durationSec = 0, rangeBytes = 4095, signal = null, ctx = null } = {},
+) {
   const t0 = Date.now();
+  if (signal?.aborted) return { status: "aborted", ms: 0 };
   if (!isSafeUpstreamUrl(mediaUrl)) {
     return { status: "error", ms: 0 };
   }
   try {
     const res = await safeFetch(mediaUrl, {
       headers: { range: `bytes=0-${rangeBytes}`, "user-agent": BROWSER_UA },
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: combinedSignal(timeoutMs, signal),
     });
 
     if (res.status === 429) {
@@ -195,9 +209,10 @@ export async function probeMedia(mediaUrl, { timeoutMs = 3500, durationSec = 0, 
     const id3Offset = getId3v2Offset(bytes);
     if (id3Offset > 0 && id3Offset + 26 > bytes.length && (totalBytes === 0 || id3Offset + 22 <= totalBytes)) {
       try {
+        consumeSubrequest(ctx);
         const flacRes = await safeFetch(mediaUrl, {
           headers: { range: `bytes=${id3Offset}-${id3Offset + 25}`, "user-agent": BROWSER_UA },
-          signal: AbortSignal.timeout(Math.min(timeoutMs, 2200)),
+          signal: combinedSignal(Math.min(timeoutMs, 2200), signal),
         });
         if (flacRes.status === 429) {
           await flacRes.body?.cancel().catch(() => {});
@@ -213,7 +228,7 @@ export async function probeMedia(mediaUrl, { timeoutMs = 3500, durationSec = 0, 
           return { status: "error", ms: Date.now() - t0 };
         }
       } catch {
-        return { status: "error", ms: Date.now() - t0 };
+        return { status: signal?.aborted ? "aborted" : "error", ms: Date.now() - t0 };
       }
     }
 
@@ -263,9 +278,10 @@ export async function probeMedia(mediaUrl, { timeoutMs = 3500, durationSec = 0, 
         try {
           const tailCap = 32768;
           const tailStart = Math.max(0, totalBytes - tailCap);
+          consumeSubrequest(ctx);
           const tailRes = await safeFetch(mediaUrl, {
             headers: { range: `bytes=${tailStart}-${totalBytes - 1}`, "user-agent": BROWSER_UA },
-            signal: AbortSignal.timeout(Math.min(timeoutMs, 2200)),
+            signal: combinedSignal(Math.min(timeoutMs, 2200), signal),
           });
           if (tailRes.status === 429) {
             await tailRes.body?.cancel().catch(() => {});
@@ -280,7 +296,7 @@ export async function probeMedia(mediaUrl, { timeoutMs = 3500, durationSec = 0, 
             return { status: "error", ms: Date.now() - t0 };
           }
         } catch {
-          return { status: "error", ms: Date.now() - t0 };
+          return { status: signal?.aborted ? "aborted" : "error", ms: Date.now() - t0 };
         }
       }
 
@@ -304,7 +320,7 @@ export async function probeMedia(mediaUrl, { timeoutMs = 3500, durationSec = 0, 
 
     return { status: "lossy", totalBytes, ms };
   } catch {
-    return { status: "error", ms: Date.now() - t0 };
+    return { status: signal?.aborted ? "aborted" : "error", ms: Date.now() - t0 };
   }
 }
 
@@ -325,6 +341,9 @@ function normalizeAudioMime(rawMime, codec = "flac") {
 export function streamResponse(url, info) {
   const codec = info.codec || "flac";
   const isLossless = Boolean(info.isLossless) || /^(flac|alac|wav|aiff)$/i.test(codec);
+  const rawBr = Number(info.bitrate) || 0;
+  // BitChord normalizes bitrate > 3000 as bps (/1000). Always emit bps so Hi-Res (>3000 kbps) is never misread.
+  const bitrateBps = rawBr > 0 ? (rawBr > 100000 ? Math.round(rawBr) : Math.round(rawBr * 1000)) : undefined;
   return json({
     url,
     codec,
@@ -339,7 +358,7 @@ export function streamResponse(url, info) {
     sampleRate: info.sampleRate,
     bitDepth: info.bitDepth,
     channels: info.channels,
-    bitrate: info.bitrate,
+    bitrate: bitrateBps,
   });
 }
 
@@ -352,7 +371,19 @@ function recordProbeTelemetry(source, probed, ctx) {
   }
 }
 
-export async function probeDirectTrack(source, rawId, mediaHref, { preferFastCd, timeoutMs, ctx, edgeCacheEnabled = true }) {
+export function evictDirectDocCache(source, rawId, preferFastCd, edgeCacheEnabled, ctx) {
+  const streamKey = directDocCacheKey(source, rawId, preferFastCd);
+  deleteL1(streamKey);
+  if (edgeCacheEnabled) deleteEdgeCache(streamKey, ctx);
+}
+
+export async function probeDirectTrack(
+  source,
+  rawId,
+  mediaHref,
+  { preferFastCd, timeoutMs, ctx, edgeCacheEnabled = true, signal = null },
+) {
+  if (signal?.aborted) return { status: "aborted", ms: 0 };
   const version = DIRECT_PROBE_VERSION[source] || "v1";
   const fp = encodeURIComponent(probeUrlFingerprint(mediaHref));
   const mode = preferFastCd ? "cd" : "hr";
@@ -360,7 +391,8 @@ export async function probeDirectTrack(source, rawId, mediaHref, { preferFastCd,
     `probe:${source}:${version}:${mode}:${encodeURIComponent(rawId)}:${fp}`,
     TTL_GD_URL_MS,
     async () => {
-      const res = await probeMedia(mediaHref, { timeoutMs, rangeBytes: 1023 });
+      consumeSubrequest(ctx);
+      const res = await probeMedia(mediaHref, { timeoutMs, rangeBytes: 1023, signal, ctx });
       recordProbeTelemetry(source, res, ctx);
       return res;
     },
@@ -371,15 +403,18 @@ export async function probeDirectTrack(source, rawId, mediaHref, { preferFastCd,
         r?.status === "ok" || r?.status === "lossy" || r?.status === "mp4_lossy" || r?.status === "hq_lossy",
     },
   );
-  if (probed?.status === "not_found") {
-    const streamKey = `${source}-stream:${mode}:${encodeURIComponent(rawId)}`;
-    deleteL1(streamKey);
-    if (edgeCacheEnabled) deleteEdgeCache(streamKey, ctx);
+  if (
+    probed?.status === "not_found" ||
+    probed?.status === "lossy" ||
+    probed?.status === "mp4_lossy" ||
+    probed?.status === "hq_lossy"
+  ) {
+    evictDirectDocCache(source, rawId, preferFastCd, edgeCacheEnabled, ctx);
   }
   return probed;
 }
 
-function isProbedDurationMismatch(expectedSec, info) {
+export function isProbedDurationMismatch(expectedSec, info) {
   const actualSec = Number(info?.durationSec) || 0;
   if (!expectedSec || expectedSec < 15 || !actualSec) return false;
   return Math.abs(actualSec - expectedSec) > MAX_VERIFIED_DURATION_DRIFT_SEC;

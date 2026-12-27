@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import worker, {
+  MANIFEST,
+  cached,
   cachedSwr,
   cleanKugouArtist,
   cleanKuwoArtist,
@@ -17,6 +19,7 @@ import worker, {
   getBenchmarkSnapshot,
   getMirrorSnapshot,
   getSourceScore,
+  hydrateSourceMetrics,
   isCircuitOpen,
   isEdgeCacheAvailable,
   isMirrorCoolingDown,
@@ -84,7 +87,7 @@ test("best-playable retention, strict FLAC-in-MP4 rejection, half-open decay, du
     assert.equal(keepRes.status, 200);
     const keepJson = await keepRes.json();
     assert.equal(keepJson.codec, "mp3");
-    assert.equal(keepJson.bitrate, 320);
+    assert.equal(keepJson.bitrate, 320000);
 
     // FLAC-in-MP4 rejected in quality=strict (requires container === "flac"), accepted in lossless
     const mp4FlacId = encodeId({ s: "kw", i: "kw-flac-mp4", d: 200 });
@@ -365,7 +368,7 @@ test("NetEase non-CF resolver pool failover, HTTPS upgrade, dummy host rejection
     assert.equal(m4aJson.codec, "aac");
     assert.equal(m4aJson.container, "mp4");
     assert.equal(m4aJson.mimeType, "audio/mp4");
-    assert.equal(m4aJson.bitrate, 320);
+    assert.equal(m4aJson.bitrate, 320000);
 
     const neLowId = encodeId({ s: "gd", i: "ne-low-br", d: 225 });
     assert.equal(
@@ -750,7 +753,7 @@ test("per-mirror health cooldown, hedged racing loser-abort, broken-404 circuit 
     assert.equal(bestLossyRes.status, 200);
     const bestLossyJson = await bestLossyRes.json();
     assert.equal(bestLossyJson.url, "https://m701.music.126.net/lossy/320.mp3");
-    assert.equal(bestLossyJson.bitrate, 320);
+    assert.equal(bestLossyJson.bitrate, 320000);
 
     // 6. Auto quality tier mapping, Kuwo album artwork, and top-2 distinct fast-source prewarming
     assert.deepEqual(parseQualityMode("auto", "HI_RES_LOSSLESS"), { preferFastCd: false, strictOnly: false });
@@ -1610,6 +1613,168 @@ test("soundtrack packaging, multi-artist matching, scientific bitrates, 403 CDN 
     assert.equal(hiresRetryJson.url, "https://m701.music.126.net/down/16bit.flac");
     assert.equal(hiresRetryJson.codec, "flac");
   } finally {
+    globalThis.fetch = origFetch;
+    resetSourceMetrics();
+  }
+});
+
+test("Phase 1: mirrorStats Edge Cache persistence, singleflight coalescing, VIP 30s preview mirror retry, Hi-Res bps bitrate, and structured logs", async () => {
+  resetSourceMetrics();
+
+  // 1. Per-request singleflight (ctx.inFlight) deduplicates within a request without sharing cross-request I/O Promises.
+  let loadCalls = 0;
+  const loader = async () => {
+    loadCalls += 1;
+    await new Promise((r) => setTimeout(r, 20));
+    return { ok: true, n: loadCalls };
+  };
+  const sharedReqCtx = { inFlight: new Map() };
+  const [a, b, c] = await Promise.all([
+    cached("sf-test-key", 60_000, loader, { ctx: sharedReqCtx, edgeCacheEnabled: false }),
+    cached("sf-test-key", 60_000, loader, { ctx: sharedReqCtx, edgeCacheEnabled: false }),
+    cached("sf-test-key", 60_000, loader, { ctx: sharedReqCtx, edgeCacheEnabled: false }),
+  ]);
+  assert.equal(loadCalls, 1);
+  assert.deepEqual(a, b);
+  assert.deepEqual(b, c);
+
+  // Separate requests (different ctx.inFlight) never share active I/O Promises across workerd request boundaries.
+  let crossCalls = 0;
+  const crossLoader = async () => {
+    crossCalls += 1;
+    await new Promise((r) => setTimeout(r, 20));
+    return { req: crossCalls };
+  };
+  await Promise.all([
+    cached("sf-cross-req-key", 60_000, crossLoader, { ctx: { inFlight: new Map() }, edgeCacheEnabled: false }),
+    cached("sf-cross-req-key", 60_000, crossLoader, { ctx: { inFlight: new Map() }, edgeCacheEnabled: false }),
+  ]);
+  assert.equal(crossCalls, 2);
+
+  let swrCalls = 0;
+  const swrLoader = async () => {
+    swrCalls += 1;
+    await new Promise((r) => setTimeout(r, 20));
+    return [`item-${swrCalls}`];
+  };
+  const swrReqCtx = { inFlight: new Map() };
+  const [s1, s2] = await Promise.all([
+    cachedSwr("sf-swr-key", 10_000, 60_000, swrLoader, { ctx: swrReqCtx, edgeCacheEnabled: false }),
+    cachedSwr("sf-swr-key", 10_000, 60_000, swrLoader, { ctx: swrReqCtx, edgeCacheEnabled: false }),
+  ]);
+  assert.equal(swrCalls, 1);
+  assert.deepEqual(s1, s2);
+
+  // 2. mirrorStats persists under its own Edge Cache key (never clobbered by /search-only sourceStats writes).
+  const edgeStore = new Map();
+  const origCaches = globalThis.caches;
+  try {
+    globalThis.caches = {
+      default: {
+        async match(req) {
+          const v = edgeStore.get(String(req));
+          return v ? new Response(v, { headers: { "content-type": "application/json" } }) : undefined;
+        },
+        async put(req, res) {
+          edgeStore.set(String(req), await res.text());
+        },
+        async delete(req) {
+          edgeStore.delete(String(req));
+          return true;
+        },
+      },
+    };
+    const pending = [];
+    const mockCtx = { waitUntil: (p) => pending.push(p), edgeCacheEnabled: true };
+    recordMirrorResult("gd", "gdstudio", 4000, false, 404, { endpointBroken: true, ctx: mockCtx });
+    await Promise.all(pending);
+    assert.equal(isMirrorCoolingDown("gd", "gdstudio"), true);
+
+    // Simulate a /search-only isolate with empty mirrorStats persisting sourceStats — must NOT wipe mirror cooldowns!
+    resetSourceMetrics();
+    const searchPending = [];
+    recordSourceLatency("gd", 220, true, 200, { waitUntil: (p) => searchPending.push(p), edgeCacheEnabled: true }, "search");
+    await Promise.all(searchPending);
+
+    // Cold isolate rehydrates both sourceStats and mirrorStats cleanly.
+    resetSourceMetrics();
+    assert.equal(isMirrorCoolingDown("gd", "gdstudio"), false);
+    await hydrateSourceMetrics(true);
+    assert.equal(isMirrorCoolingDown("gd", "gdstudio"), true);
+    const snap = getMirrorSnapshot();
+    const gds = snap.gd.find((m) => m.mirror === "gdstudio");
+    assert.equal(gds.endpointBroken, true);
+    assert.equal(gds.coolingDown, true);
+  } finally {
+    globalThis.caches = origCaches;
+    resetSourceMetrics();
+  }
+
+  // 3. NetEase 30s VIP preview on mirror #1 (kxwa) evicts cache and retries mirror #2 (bileizhen) for full 226s Hi-Res FLAC (>3000 kbps emitted as bps).
+  const origFetch = globalThis.fetch;
+  const origLog = console.log;
+  const logs = [];
+  try {
+    console.log = (line) => logs.push(String(line));
+    const flac30s = buildFlacHeader({ sampleRate: 44100, channels: 2, bitDepth: 16, totalSamples: 44100 * 30 });
+    const flacHiRes226s = buildFlacHeader({ sampleRate: 96000, channels: 2, bitDepth: 24, totalSamples: 96000 * 226 });
+    let kxwaHits = 0;
+    let bileizhenHits = 0;
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("yy.kxwa.top/lx/api/?source=wy&songmid=vip-preview-226")) {
+        kxwaHits += 1;
+        return new Response(
+          JSON.stringify({ code: 200, url: "https://m701.music.126.net/vip/30s-preview.flac", br: 980 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u === "https://m701.music.126.net/vip/30s-preview.flac") {
+        return new Response(flac30s, {
+          status: 206,
+          headers: { "content-type": "audio/flac", "content-range": "bytes 0-25/3500000" },
+        });
+      }
+      if (u.includes("api.bileizhen.top/api/netease?id=vip-preview-226")) {
+        bileizhenHits += 1;
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://m801.music.126.net/full/226s-hires.flac" },
+        });
+      }
+      if (u === "https://m801.music.126.net/full/226s-hires.flac") {
+        // 90,343,500 bytes over 226s ~= 3198 kbps -> must emit 3,198,000 bps so BitChord (>3000 rule) reads 3198 kbps!
+        return new Response(flacHiRes226s, {
+          status: 206,
+          headers: { "content-type": "audio/flac", "content-range": "bytes 0-25/90343500" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    const vipId = encodeId({ s: "gd", i: "vip-preview-226", d: 226 });
+    const res = await worker.fetch(
+      new Request(`https://example.workers.dev/stream/${vipId}?quality=hires`),
+      { ENABLE_LOGS: "1" },
+    );
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.url, "https://m801.music.126.net/full/226s-hires.flac");
+    assert.equal(body.bitDepth, 24);
+    assert.equal(body.sampleRate, 96000);
+    assert.equal(body.bitrate, 3198000);
+    assert.ok(kxwaHits >= 1 && bileizhenHits >= 1);
+    // Second call uses newly cached full-length bileizhen URL (no extra kxwa preview hit).
+    const prevKxwaHits = kxwaHits;
+    const res2 = await worker.fetch(new Request(`https://example.workers.dev/stream/${vipId}?quality=hires`));
+    assert.equal(res2.status, 200);
+    assert.equal((await res2.json()).url, "https://m801.music.126.net/full/226s-hires.flac");
+    assert.equal(kxwaHits, prevKxwaHits);
+    // Structured JSON log emitted when ENABLE_LOGS="1".
+    const parsedLogs = logs.map((l) => JSON.parse(l));
+    assert.ok(parsedLogs.some((e) => e.event === "stream" && e.status === 200 && e.mirror === "bileizhen"));
+  } finally {
+    console.log = origLog;
     globalThis.fetch = origFetch;
     resetSourceMetrics();
   }

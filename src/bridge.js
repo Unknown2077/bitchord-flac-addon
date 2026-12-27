@@ -11,6 +11,7 @@ import {
   MAX_VERIFIED_DURATION_DRIFT_SEC,
   PENALTY_TAG_REGEXES,
   TTL_SEARCH_FRESH_MS,
+  consumeSubrequest,
 } from "./config.js";
 import { cached } from "./cache.js";
 import { fetchJsonWithStatus } from "./net.js";
@@ -299,6 +300,7 @@ async function lookupDeezerCjkBridge(query, { ctx = null, env = null, edgeCacheE
     async () => {
       const base = getEnvUrl(env, "DEEZER_BASE", DEFAULT_DEEZER_BASE);
       const searchUrl = `${base}/search?q=${encodeURIComponent(query)}&limit=5`;
+      consumeSubrequest(ctx, 2);
       const [jaRes, enRes] = await Promise.all([
         fetchJsonWithStatus(searchUrl, 1800, { "accept-language": "ja-JP,ja;q=0.9", "user-agent": BROWSER_UA }),
         fetchJsonWithStatus(searchUrl, 1800, { "accept-language": "en-US,en;q=0.9", "user-agent": BROWSER_UA }),
@@ -426,6 +428,7 @@ async function lookupJapaneseBilingualBridge(query, { ctx = null, env = null, ed
     async () => {
       const base = getEnvUrl(env, "ITUNES_BASE", DEFAULT_ITUNES_BASE);
       const searchUrl = `${base}/search?term=${encodeURIComponent(query)}&entity=song&country=JP&lang=ja_jp&limit=5`;
+      consumeSubrequest(ctx);
       const res = await fetchJsonWithStatus(searchUrl, 1800, { "user-agent": BROWSER_UA });
       if (!res.ok) {
         failed = true;
@@ -482,6 +485,7 @@ async function lookupJapaneseBilingualBridge(query, { ctx = null, env = null, ed
             }
           } else if (picked.trackId) {
             const usUrl = `${base}/lookup?id=${encodeURIComponent(String(picked.trackId))}&country=US`;
+            consumeSubrequest(ctx);
             const usRes = await fetchJsonWithStatus(usUrl, 1500, { "user-agent": BROWSER_UA });
             if (!usRes.ok) {
               failed = true;
@@ -514,6 +518,7 @@ async function lookupJapaneseBilingualBridge(query, { ctx = null, env = null, ed
         const jpTitle = String(candidate.trackName).trim();
         const jpArtist = String(candidate.artistName).trim();
         const usUrl = `${base}/lookup?id=${encodeURIComponent(String(candidate.trackId))}&country=US`;
+        consumeSubrequest(ctx);
         const usRes = await fetchJsonWithStatus(usUrl, 1500, { "user-agent": BROWSER_UA });
         if (!usRes.ok) {
           failed = true;

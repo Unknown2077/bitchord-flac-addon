@@ -1,5 +1,6 @@
 import {
-  BENCHMARK_EDGE_KEY,
+  BENCHMARK_MIRRORS_EDGE_KEY,
+  BENCHMARK_SOURCES_EDGE_KEY,
   CIRCUIT_FAIL_THRESHOLD,
   CIRCUIT_OPEN_MS,
   FAILURE_PENALTY_MS,
@@ -18,11 +19,13 @@ import {
   TTL_BENCHMARK_EDGE_MS,
 } from "./config.js";
 import { getEdgeCache, putEdgeCache } from "./cache.js";
+import { getKugouBackupBase } from "./utils.js";
 
 const sourceStats = new Map();
 const mirrorStats = new Map();
 let metricsHydrated = false;
-let lastStatsPersistMs = 0;
+let lastSourcePersistMs = 0;
+let lastMirrorPersistMs = 0;
 
 function initSourceStat(source) {
   const seed = SEED_LATENCY_MS[source] ?? 3000;
@@ -76,7 +79,8 @@ export function resetSourceMetrics() {
   sourceStats.clear();
   mirrorStats.clear();
   metricsHydrated = false;
-  lastStatsPersistMs = 0;
+  lastSourcePersistMs = 0;
+  lastMirrorPersistMs = 0;
 }
 
 export function isMirrorCoolingDown(source, name, now = Date.now()) {
@@ -97,11 +101,12 @@ export function recordMirrorResult(
   ms,
   ok = true,
   status = 0,
-  { endpointBroken = false, now = Date.now() } = {},
+  { endpointBroken = false, now = Date.now(), ctx = null } = {},
 ) {
   const key = mirrorKey(source, name);
   const stat = mirrorStats.get(key) ?? initMirrorStat(source, name);
   const clampedMs = Math.max(20, Math.min(12000, Math.round(ms || 0)));
+  let newlyCooledDown = false;
   if (status) stat.lastStatus = status;
   if (ok) {
     stat.ewmaMs =
@@ -116,14 +121,17 @@ export function recordMirrorResult(
     stat.failures = Math.min(5, stat.failures + 1);
     stat.ewmaMs = Math.min(12000, Math.round(stat.ewmaMs * 0.7 + Math.max(clampedMs, 3500) * 0.3));
     if (endpointBroken) {
+      if (!stat.cooldownUntil || stat.cooldownUntil <= now) newlyCooledDown = true;
       stat.endpointBroken = true;
       stat.cooldownUntil = Math.max(stat.cooldownUntil || 0, now + MIRROR_BROKEN_COOLDOWN_MS);
     } else if (stat.failures >= MIRROR_FAIL_THRESHOLD) {
+      if (!stat.cooldownUntil || stat.cooldownUntil <= now) newlyCooledDown = true;
       const openMs = status === 429 ? MIRROR_RATE_LIMIT_MS : MIRROR_COOLDOWN_MS;
       stat.cooldownUntil = Math.max(stat.cooldownUntil || 0, now + openMs);
     }
   }
   stat.lastUpdated = now;
+  if (ctx) persistMirrorMetrics(ctx, { force: newlyCooledDown });
 }
 
 export function getMirrorScore(source, name, now = Date.now()) {
@@ -133,11 +141,19 @@ export function getMirrorScore(source, name, now = Date.now()) {
   return stat.ewmaMs + meta.biasMs + stat.failures * 1200 + (stat.endpointBroken ? 6000 : 0);
 }
 
-export function getMirrorSnapshot(now = Date.now()) {
+export function getMirrorSnapshot(now = Date.now(), env = null) {
   const out = {};
   for (const [source, list] of Object.entries(MIRROR_CATALOG)) {
-    out[source] = list
-      .map(({ name }) => {
+    const names = list.map((m) => m.name);
+    if (
+      source === "kg" &&
+      !names.includes("kxwa-backup") &&
+      (mirrorStats.has(mirrorKey("kg", "kxwa-backup")) || Boolean(getKugouBackupBase(env)))
+    ) {
+      names.push("kxwa-backup");
+    }
+    out[source] = names
+      .map((name) => {
         const coolingDown = isMirrorCoolingDown(source, name, now);
         const stat = mirrorStats.get(mirrorKey(source, name)) ?? initMirrorStat(source, name);
         return {
@@ -159,19 +175,43 @@ export function getMirrorSnapshot(now = Date.now()) {
   return out;
 }
 
-export async function hydrateSourceMetrics(edgeCacheEnabled = true) {
+function isKnownMirror(source, name) {
+  if (MIRROR_CATALOG[source]?.some((m) => m.name === name)) return true;
+  return source === "kg" && name === "kxwa-backup";
+}
+
+export async function hydrateSourceMetrics(edgeCacheEnabled = true, ctx = null) {
   for (const s of KNOWN_SOURCES) {
     if (!sourceStats.has(s)) initSourceStat(s);
   }
   if (metricsHydrated || !edgeCacheEnabled) return;
-  const saved = await getEdgeCache(BENCHMARK_EDGE_KEY);
+  const [savedSources, savedMirrors] = await Promise.all([
+    getEdgeCache(BENCHMARK_SOURCES_EDGE_KEY, ctx),
+    getEdgeCache(BENCHMARK_MIRRORS_EDGE_KEY, ctx),
+  ]);
   metricsHydrated = true;
-  if (!saved || typeof saved !== "object") return;
-  for (const [source, entry] of Object.entries(saved)) {
-    if (!KNOWN_SOURCES.includes(source) || !entry || typeof entry.ewmaMs !== "number") continue;
-    const current = sourceStats.get(source);
-    if (!current || current.lastUpdated < (entry.lastUpdated || 0)) {
-      sourceStats.set(source, { ...initSourceStat(source), ...entry });
+  if (savedSources && typeof savedSources === "object") {
+    const mapObj = savedSources.sources && typeof savedSources.sources === "object" ? savedSources.sources : savedSources;
+    for (const [source, entry] of Object.entries(mapObj)) {
+      if (!KNOWN_SOURCES.includes(source) || !entry || typeof entry.ewmaMs !== "number") continue;
+      const current = sourceStats.get(source);
+      if (!current || current.lastUpdated < (entry.lastUpdated || 0)) {
+        sourceStats.set(source, { ...initSourceStat(source), ...entry });
+      }
+    }
+  }
+  if (savedMirrors && typeof savedMirrors === "object") {
+    for (const [key, entry] of Object.entries(savedMirrors)) {
+      if (!entry || typeof entry.ewmaMs !== "number") continue;
+      const sepIdx = key.indexOf(":");
+      if (sepIdx <= 0) continue;
+      const source = key.slice(0, sepIdx);
+      const name = key.slice(sepIdx + 1);
+      if (!isKnownMirror(source, name)) continue;
+      const current = mirrorStats.get(key);
+      if (!current || current.lastUpdated < (entry.lastUpdated || 0)) {
+        mirrorStats.set(key, { ...initMirrorStat(source, name), ...entry, source, mirror: name });
+      }
     }
   }
 }
@@ -179,14 +219,32 @@ export async function hydrateSourceMetrics(edgeCacheEnabled = true) {
 function persistSourceMetrics(ctx, { force = false } = {}) {
   if (!ctx || ctx.edgeCacheEnabled === false) return;
   const now = Date.now();
-  if (!force && lastStatsPersistMs && now - lastStatsPersistMs < METRICS_PERSIST_THROTTLE_MS) return;
-  lastStatsPersistMs = now;
+  if (!force && lastSourcePersistMs && now - lastSourcePersistMs < METRICS_PERSIST_THROTTLE_MS) return;
+  lastSourcePersistMs = now;
   for (const s of KNOWN_SOURCES) {
     if (!sourceStats.has(s)) initSourceStat(s);
   }
   putEdgeCache(
-    BENCHMARK_EDGE_KEY,
+    BENCHMARK_SOURCES_EDGE_KEY,
     Object.fromEntries(sourceStats.entries()),
+    TTL_BENCHMARK_EDGE_MS,
+    ctx,
+  );
+}
+
+function persistMirrorMetrics(ctx, { force = false } = {}) {
+  if (!ctx || ctx.edgeCacheEnabled === false) return;
+  const populated = [];
+  for (const [key, stat] of mirrorStats.entries()) {
+    if (stat.lastUpdated > 0) populated.push([key, stat]);
+  }
+  if (populated.length === 0) return;
+  const now = Date.now();
+  if (!force && lastMirrorPersistMs && now - lastMirrorPersistMs < METRICS_PERSIST_THROTTLE_MS) return;
+  lastMirrorPersistMs = now;
+  putEdgeCache(
+    BENCHMARK_MIRRORS_EDGE_KEY,
+    Object.fromEntries(populated),
     TTL_BENCHMARK_EDGE_MS,
     ctx,
   );

@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import worker, {
+  MANIFEST,
+  cached,
   cachedSwr,
   cleanKugouArtist,
   cleanKuwoArtist,
@@ -17,6 +19,7 @@ import worker, {
   getBenchmarkSnapshot,
   getMirrorSnapshot,
   getSourceScore,
+  hydrateSourceMetrics,
   isCircuitOpen,
   isEdgeCacheAvailable,
   isMirrorCoolingDown,
@@ -152,11 +155,11 @@ test("validation, secret prefix, empty relevance, duration units, and HEAD enfor
   assert.equal(await headMan.text(), "");
 });
 
-test("v1.2.1 manifest ETag 304, unknown stream 404, and FLAC-first source ranking", async () => {
+test("manifest ETag 304, unknown stream 404, and FLAC-first source ranking", async () => {
   resetSourceMetrics();
   const manRes = await worker.fetch(new Request("https://example.workers.dev/manifest.json"));
   const etag = manRes.headers.get("etag");
-  assert.equal(etag, '"v1.2.1"');
+  assert.equal(etag, `"v${MANIFEST.version}"`);
   const manJson = await manRes.json();
   assert.equal(manJson.name, "Lossless FLAC");
   const notMod = await worker.fetch(
@@ -297,7 +300,7 @@ test("E2E worker.fetch for OPTIONS, POST 405, /benchmark, and gd MP3 -> kw FLAC 
   const bench = await worker.fetch(new Request("https://example.workers.dev/benchmark"));
   assert.equal(bench.status, 200);
   const benchJson = await bench.json();
-  assert.equal(benchJson.version, "1.2.1");
+  assert.equal(benchJson.version, MANIFEST.version);
   assert.equal(benchJson.ranking.length, 3);
   assert.ok(Array.isArray(benchJson.mirrors?.gd) && benchJson.mirrors.gd.length === 5);
   assert.ok(Array.isArray(benchJson.mirrors?.kw) && benchJson.mirrors.kw.length === 3);

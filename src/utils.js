@@ -427,6 +427,10 @@ export function getKugouKxwaBase(env) {
   return getEnvUrl(env, "KUGOU_KXWA_BASE", getNeteaseKxwaBase(env));
 }
 
+export function getKugouBackupBase(env) {
+  return getEnvUrl(env, "KUGOU_BACKUP_KXWA_BASE", "");
+}
+
 export function normalizeAudioHref(rawUrl) {
   if (typeof rawUrl !== "string") return "";
   const trimmed = rawUrl.trim();

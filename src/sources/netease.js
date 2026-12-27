@@ -4,6 +4,7 @@ import {
   LX_MUSIC_UA,
   MIN_LOSSLESS_FLAC_KBPS,
   NETEASE_HEADERS,
+  consumeSubrequest,
 } from "../config.js";
 import { getCachedDirectDoc } from "../cache.js";
 import { isCircuitOpen, recordSourceLatency } from "../metrics.js";
@@ -37,6 +38,7 @@ export async function searchGdNetease(q, ctx = null, { ignoreCircuit = false, en
   if (!ignoreCircuit && isCircuitOpen("gd")) return [];
 
   const neUrl = `${getNeteaseSearchUrl(env)}?s=${encodeURIComponent(q)}&type=1&limit=10`;
+  consumeSubrequest(ctx);
   const neRes = await fetchJsonWithStatus(neUrl, 2200, NETEASE_HEADERS);
   const neSongs = neRes.ok ? neRes.data?.result?.songs : null;
   if (neRes.ok && neRes.data?.code === 200 && Number(neRes.data?.result?.songCount) === 0) {
@@ -72,9 +74,11 @@ export async function searchGdNetease(q, ctx = null, { ignoreCircuit = false, en
   }
 
   const url = `${getGdBase(env)}?types=search&source=netease&name=${encodeURIComponent(q)}&count=10&pages=1`;
+  consumeSubrequest(ctx);
   let res = await fetchJsonWithStatus(url, 2200, GD_HEADERS);
   if (!res.ok && isRetryableUpstreamStatus(res.status)) {
     await new Promise((r) => setTimeout(r, 250));
+    consumeSubrequest(ctx);
     res = await fetchJsonWithStatus(url, 2200, GD_HEADERS);
   }
   recordSourceLatency("gd", res.ms, res.ok && Array.isArray(res.data), res.status, ctx, "search");
@@ -104,7 +108,7 @@ export async function searchGdNetease(q, ctx = null, { ignoreCircuit = false, en
 
 async function resolveGdNetease(
   id,
-  { preferFastCd = false, hasFallback = false, prewarm = false, ctx = null, env = null } = {},
+  { preferFastCd = false, hasFallback = false, prewarm = false, excludeMirrors = null, signal = null, ctx = null, env = null } = {},
 ) {
   const encId = encodeURIComponent(id);
   const totalBudgetMs = prewarm ? 3000 : hasFallback ? 4800 : 8000;
@@ -144,6 +148,7 @@ async function resolveGdNetease(
           const rem = timeout - (Date.now() - t0);
           if (rem >= 350) {
             const flacUrl = `${base}/?source=wy&songmid=${encId}&quality=flac`;
+            consumeSubrequest(ctx);
             const resFlac = await fetchJsonWithStatus(flacUrl, rem, { "user-agent": LX_MUSIC_UA }, { signal });
             if (resFlac.ok && resFlac.data?.code === 200) {
               const href = normalizeAudioHref(resFlac.data?.url);
@@ -231,6 +236,8 @@ async function resolveGdNetease(
     totalBudgetMs,
     maxMirrors: prewarm ? 2 : 0,
     allowLastResort: !prewarm,
+    excludeMirrors,
+    parentSignal: signal,
     ctx,
   });
 }

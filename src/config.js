@@ -31,6 +31,8 @@ export const DEFAULT_KUWO_NXINXZ_BASE = "https://music.nxinxz.com/kw.php";
 export const DEFAULT_KUGOU_SEARCH_URL = "https://mobiles.kugou.com/api/v3/search/song";
 export const DEFAULT_DEEZER_BASE = "https://api.deezer.com";
 export const DEFAULT_ITUNES_BASE = "https://itunes.apple.com";
+export const DEFAULT_BITCHORD_AUTH_ISSUER = "https://bitchord-auth.kushagrasingh.in";
+export const DEFAULT_BITCHORD_AUTH_JWKS_URL = `${DEFAULT_BITCHORD_AUTH_ISSUER}/.well-known/jwks.json`;
 
 export const DUMMY_AUDIO_HOST_RE = /(?:^|\.)(?:gitcode\.com|github\.com|githubusercontent\.com)$/i;
 export const LX_MUSIC_UA = "lx-music";
@@ -65,6 +67,7 @@ export const ENDPOINT_BROKEN_MSG_RE =
   /接口不存在|(?:endpoint|route|path|api|page)\s+not\s*found|^\s*(?:404\s+)?not\s*found\s*$|invalid\s*(?:endpoint|route|path)|deprecated|no\s*route|unauthorized|forbidden/i;
 
 export const MAX_CACHE_ENTRIES = 500;
+export const MAX_SUBREQUESTS_PER_INVOCATION = 44;
 export const MAX_SEARCH_RESULTS = 12;
 export const MAX_QUERY_LENGTH = 200;
 export const MAX_TRACK_ID_LENGTH = 2048;
@@ -72,6 +75,7 @@ export const MAX_EMBEDDED_FALLBACKS = 4;
 export const MAX_FALLBACK_DURATION_DRIFT_SEC = 3;
 export const MAX_VERIFIED_DURATION_DRIFT_SEC = 5;
 export const STREAM_TOTAL_BUDGET_MS = 22000;
+export const STREAM_SOURCE_HEDGE_DELAY_MS = 1400;
 export const MAX_KUWO_SEARCH_BYTES = 512 * 1024;
 export const SLOW_SOURCE_GRACE_MS = 500;
 export const HIRES_KBPS_THRESHOLD = 1600;
@@ -171,7 +175,9 @@ export const STREAM_TIER_BIAS_MS = {
 export const FAILURE_PENALTY_MS = 4500;
 export const STREAM_FAILURE_PENALTY_MS = 6000;
 export const MAX_PENALTY_MS = 24000;
-export const BENCHMARK_EDGE_KEY = "metrics:v2";
+export const BENCHMARK_SOURCES_EDGE_KEY = "metrics:sources:v3";
+export const BENCHMARK_MIRRORS_EDGE_KEY = "metrics:mirrors:v3";
+export const BENCHMARK_EDGE_KEY = BENCHMARK_SOURCES_EDGE_KEY;
 
 export const MIRROR_CATALOG = {
   gd: [
@@ -195,7 +201,7 @@ export const DIRECT_PROBE_VERSION = { gd: "v2", kw: "v2", kg: "v1" };
 
 const CORS_BASE = {
   "access-control-allow-origin": "*",
-  "access-control-expose-headers": "content-length, content-range, accept-ranges, etag",
+  "access-control-expose-headers": "content-length, content-range, accept-ranges, etag, www-authenticate",
 };
 
 export function withCors(extra = {}) {
@@ -215,6 +221,27 @@ export function json(value, status = 200, cacheControl = "no-store", extraHeader
 
 export function emptyResponse(status, extraHeaders = {}) {
   return new Response(null, { status, headers: withCors(extraHeaders) });
+}
+
+export function consumeSubrequest(ctx, count = 1) {
+  if (!ctx?.subrequests) return true;
+  ctx.subrequests.used += count;
+  return ctx.subrequests.used <= ctx.subrequests.limit;
+}
+
+export function remainingSubrequests(ctx) {
+  if (!ctx?.subrequests) return MAX_SUBREQUESTS_PER_INVOCATION;
+  return Math.max(0, ctx.subrequests.limit - ctx.subrequests.used);
+}
+
+export function logEvent(env, payload) {
+  if (env?.ENABLE_LOGS === "0") return;
+  if (typeof process !== "undefined" && env?.ENABLE_LOGS !== "1") return;
+  try {
+    console.log(JSON.stringify(payload));
+  } catch {
+    // ignore serialization failures
+  }
 }
 
 export function raceWithTimeout(promise, ms, fallbackValue) {

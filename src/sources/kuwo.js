@@ -4,6 +4,7 @@ import {
   HIRES_KBPS_THRESHOLD,
   LX_MUSIC_UA,
   MAX_KUWO_SEARCH_BYTES,
+  consumeSubrequest,
 } from "../config.js";
 import { getCachedDirectDoc } from "../cache.js";
 import { isCircuitOpen, recordSourceLatency } from "../metrics.js";
@@ -192,6 +193,7 @@ export async function searchKuwo(q, ctx = null, { ignoreCircuit = false, env = n
   const t0 = Date.now();
   let parsed = null;
   let status = 0;
+  consumeSubrequest(ctx);
   try {
     const res = await safeFetch(
       url,
@@ -264,7 +266,7 @@ export async function searchKuwo(q, ctx = null, { ignoreCircuit = false, env = n
 
 async function resolveKuwo(
   id,
-  { preferFastCd = false, hasFallback = false, prewarm = false, ctx = null, env = null } = {},
+  { preferFastCd = false, hasFallback = false, prewarm = false, excludeMirrors = null, signal = null, ctx = null, env = null } = {},
 ) {
   const encId = encodeURIComponent(id);
   const totalBudgetMs = prewarm ? 3200 : hasFallback ? 4200 : 6200;
@@ -305,6 +307,7 @@ async function resolveKuwo(
               if (unwrapRem < 250) {
                 return { doc: null, status: 0, ms: Date.now() - t0, aborted: Boolean(signal?.aborted) };
               }
+              consumeSubrequest(ctx);
               const unwrapped = await resolveRedirectMirror(href, base, {
                 timeoutMs: unwrapRem,
                 headers: { "user-agent": LX_MUSIC_UA },
@@ -331,6 +334,8 @@ async function resolveKuwo(
     totalBudgetMs,
     maxMirrors: prewarm ? 2 : 0,
     allowLastResort: !prewarm,
+    excludeMirrors,
+    parentSignal: signal,
     ctx,
   });
 }
