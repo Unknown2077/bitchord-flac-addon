@@ -1,7 +1,7 @@
 export const MANIFEST = {
   id: "dev.unknown2077.flac",
   name: "Lossless FLAC",
-  version: "1.2.1",
+  version: "1.2.2",
   resources: ["search", "stream"],
   allowDownloads: 1,
   settings: [
