@@ -1,4 +1,4 @@
-// BitChord addon: Speed-Benchmarked Lossless FLAC Aggregator (v1.2.1)
+// BitChord addon: Speed-Benchmarked Lossless FLAC Aggregator (v1.2.2)
 // - Verified 16-bit and 24-bit Lossless FLAC across 3 direct-CDN catalogs (gd -> kw -> kg)
 // - Hedged mirror & source pools, circuit breakers, cross-script CJK bridging, L1/L2 SWR cache, opt-in BitChord Auth v1
 // Protocol: https://bitchord.kushagrasingh.in/docs
