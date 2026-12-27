@@ -18,7 +18,7 @@
 ---
 
 > [!TIP]
-> **Want to test it before deploying?** Try the [hosted 7-day demo](https://bitchord-flac.vercel.app) (50 streams/day, GitHub sign-in). When ready to self-host on your own Cloudflare Worker, use the one-command installer below and consider giving the repo a **Star** to bookmark updates.
+> **Want to test it before deploying?** Try the [hosted 30-day demo](https://bitchord-flac.vercel.app) (100 streams/day, GitHub sign-in). When ready to self-host on your own Cloudflare Worker, use the one-command installer below and consider giving the repo a **Star** to bookmark updates.
 
 ---
 
