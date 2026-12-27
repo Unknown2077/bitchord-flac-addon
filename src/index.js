@@ -1,6 +1,6 @@
 // BitChord addon: Speed-Benchmarked Lossless FLAC Aggregator (v1.2.1)
 // - Verified 16-bit and 24-bit Lossless FLAC across 3 direct-CDN catalogs (gd -> kw -> kg)
-// - Hedged mirror & source pools, circuit breakers, cross-script CJK bridging, L1/L2 SWR cache
+// - Hedged mirror & source pools, circuit breakers, cross-script CJK bridging, L1/L2 SWR cache, opt-in BitChord Auth v1
 // Protocol: https://bitchord.kushagrasingh.in/docs
 
 import {
@@ -11,6 +11,7 @@ import {
   json,
   withCors,
 } from "./config.js";
+import { normalizeAuthHost, parseBitChordAuthHosts, resetBitChordAuthCache, verifyBitChordAuth } from "./auth.js";
 import { extractBilingualTitle } from "./bridge.js";
 import { cached, cachedSwr, isEdgeCacheAvailable } from "./cache.js";
 import { detectMp4Codec, isMp4Header, parseFlacHeader, probeMedia } from "./media.js";
@@ -75,6 +76,8 @@ export {
   isMp4Header,
   isSafeUpstreamUrl,
   isValidSourceRef,
+  normalizeAuthHost,
+  parseBitChordAuthHosts,
   parseBitrateKbps,
   parseFlacHeader,
   parseKuwoJson,
@@ -84,11 +87,13 @@ export {
   recordMirrorResult,
   recordSourceLatency,
   relevanceScore,
+  resetBitChordAuthCache,
   resetMirrorMetrics,
   resetSourceMetrics,
   safeFetch,
   stripLeakedPackagingWords,
   stripPackagingAsides,
+  verifyBitChordAuth,
 };
 
 export function matchRoute(pathname) {
@@ -151,21 +156,24 @@ export default {
     }
 
     if (matched.route === "manifest") {
+      const authEnabled = parseBitChordAuthHosts(env).length > 0;
+      const etag = authEnabled ? `"v${MANIFEST.version}-auth"` : MANIFEST_ETAG;
       const inm = request.headers.get("if-none-match") || "";
-      if (inm.includes(MANIFEST_ETAG)) {
+      if (inm.includes(etag)) {
         return emptyResponse(304, {
-          etag: MANIFEST_ETAG,
+          etag,
           "cache-control": "public, max-age=300",
         });
       }
       if (request.method === "HEAD") {
         return emptyResponse(200, {
           "content-type": "application/json; charset=utf-8",
-          etag: MANIFEST_ETAG,
+          etag,
           "cache-control": "public, max-age=300",
         });
       }
-      return json(MANIFEST, 200, "public, max-age=300", { etag: MANIFEST_ETAG });
+      const manifestBody = authEnabled ? { ...MANIFEST, bitchordAuth: true } : MANIFEST;
+      return json(manifestBody, 200, "public, max-age=300", { etag });
     }
 
     const edgeCacheEnabled = isEdgeCacheAvailable(url.hostname);
@@ -184,11 +192,20 @@ export default {
       return json({ version: MANIFEST.version, ranking, mirrors: getMirrorSnapshot(Date.now(), env) });
     }
 
-    if (matched.route === "search") {
-      return handleSearch(url, env, ctx, edgeCacheEnabled);
-    }
-
-    if (matched.route === "stream") {
+    if (matched.route === "search" || matched.route === "stream") {
+      const internalSecret =
+        env && typeof env.INTERNAL_AUTH_SECRET === "string" ? env.INTERNAL_AUTH_SECRET.trim() : "";
+      const providedInternal = String(request.headers.get("x-internal-auth") || "").trim();
+      const bypassBitChordAuth = Boolean(
+        internalSecret && providedInternal && (await timingSafeEqualStr(providedInternal, internalSecret)),
+      );
+      if (!bypassBitChordAuth) {
+        const authCheck = await verifyBitChordAuth(request, env, { ctx });
+        if (!authCheck.ok) return authCheck.response;
+      }
+      if (matched.route === "search") {
+        return handleSearch(url, env, ctx, edgeCacheEnabled);
+      }
       return handleStream(url, matched.id, env, ctx, edgeCacheEnabled);
     }
 

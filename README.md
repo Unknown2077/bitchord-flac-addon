@@ -134,6 +134,8 @@ Copy [.dev.vars.example](.dev.vars.example) to `.dev.vars` for local development
 | Variable | Required | Purpose |
 | --- | --- | --- |
 | `ADDON_SECRET` | No | Locks all routes behind `/YOUR_SECRET/...` so only you can access your Worker. |
+| `BITCHORD_AUTH_HOSTS` | No | Comma-separated hostnames requiring BitChord hardware-attested app auth (`bitchordAuth: true`). |
+| `INTERNAL_AUTH_SECRET` | No | Optional shared secret (`x-internal-auth`) allowing trusted Service Binding callers to bypass `BITCHORD_AUTH_HOSTS`. |
 
 <details>
 <summary><strong>Advanced upstream, bridge, and resolver URL overrides</strong></summary>
@@ -144,7 +146,7 @@ All defaults are documented in [.dev.vars.example](.dev.vars.example).
 | --- | --- |
 | `GD_BASE`, `NETEASE_SEARCH_URL`, `KUWO_SEARCH_URL`, `KUGOU_SEARCH_URL` | Override primary catalog search or stream upstream URLs. |
 | `DEEZER_BASE`, `ITUNES_BASE` | Override cross-script metadata bridge endpoints. |
-| `NETEASE_KXWA_BASE`, `NETEASE_BILEIZHEN_BASE`, `NETEASE_JFJT_BASE`, `NETEASE_QIJIEYA_BASE`, `KUWO_HAITANGW_BASE`, `KUWO_NXINXZ_BASE`, `KUGOU_KXWA_BASE` | Override NetEase, Kuwo, and Kugou stream resolver pool hosts. |
+| `NETEASE_KXWA_BASE`, `NETEASE_BILEIZHEN_BASE`, `NETEASE_JFJT_BASE`, `NETEASE_QIJIEYA_BASE`, `KUWO_HAITANGW_BASE`, `KUWO_NXINXZ_BASE`, `KUGOU_KXWA_BASE`, `KUGOU_BACKUP_KXWA_BASE` | Override NetEase, Kuwo, and Kugou stream resolver pool hosts (plus optional Kugou backup mirror). |
 
 </details>
 
