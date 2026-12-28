@@ -2,6 +2,8 @@ import {
   BROWSER_UA,
   HIRES_KBPS_THRESHOLD,
   HQ_LOSSY_FORMAT_RE,
+  KUGOU_ATTR1_HIRES_24_MASK,
+  KUGOU_ATTR1_HIRES_96_MASK,
   LX_MUSIC_UA,
   consumeSubrequest,
 } from "../config.js";
@@ -71,7 +73,13 @@ export async function searchKugou(q, ctx = null, { ignoreCircuit = false, env = 
       buildKugouArtworkUrl(item.trans_param?.union_cover) || buildKugouArtworkUrl(item.album_sizable_cover);
 
     const sqSize = Number(item.sqfilesize) || 0;
-    const kbps = (sqSize > 0 && duration > 0 ? estimateKbps(sqSize, duration) : 0) || 950;
+    const sqKbps = (sqSize > 0 && duration > 0 ? estimateKbps(sqSize, duration) : 0) || 950;
+    const rawAttr1 = Number(item.trans_param?.qualitymap?.attr1);
+    const attr1 = Number.isFinite(rawAttr1) && rawAttr1 !== -1 ? rawAttr1 >>> 0 : 0;
+    const hasHiRes96 = (attr1 & KUGOU_ATTR1_HIRES_96_MASK) !== 0;
+    const hasHiRes24 = hasHiRes96 || (attr1 & KUGOU_ATTR1_HIRES_24_MASK) !== 0;
+    const hiresRank = hasHiRes96 ? 2 : hasHiRes24 || sqKbps >= HIRES_KBPS_THRESHOLD ? 1 : 0;
+    const kbps = hasHiRes96 ? Math.max(sqKbps, 3000) : hasHiRes24 ? Math.max(sqKbps, 1800) : sqKbps;
 
     out.push({
       id: encodeId({ s: "kg", i: hash, ...(duration ? { d: duration } : {}) }),
@@ -81,10 +89,12 @@ export async function searchKugou(q, ctx = null, { ignoreCircuit = false, env = 
       ...(artworkURL ? { artworkURL } : {}),
       ...(duration ? { duration } : {}),
       format: "flac",
-      audioQuality: kbps >= HIRES_KBPS_THRESHOLD ? "HI_RES_LOSSLESS" : "LOSSLESS",
+      audioQuality: hiresRank > 0 ? "HI_RES_LOSSLESS" : "LOSSLESS",
       _source: "kg",
       _tier: 2,
       _kbps: kbps,
+      _cdKbps: sqKbps,
+      _hiresRank: hiresRank,
     });
   }
   return out;

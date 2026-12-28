@@ -4,6 +4,7 @@ import {
   LX_MUSIC_UA,
   MIN_LOSSLESS_FLAC_KBPS,
   NETEASE_HEADERS,
+  NETEASE_SQ_HIRES_KBPS,
   consumeSubrequest,
 } from "../config.js";
 import { getCachedDirectDoc } from "../cache.js";
@@ -56,6 +57,25 @@ export async function searchGdNetease(q, ctx = null, { ignoreCircuit = false, en
       const duration = durationSeconds(song.dt, { isMs: true });
       const rawArt = typeof song.al?.picUrl === "string" ? song.al.picUrl.trim() : "";
       const artworkURL = rawArt ? rawArt.replace(/^http:\/\//i, "https://") : undefined;
+      const hrBr = parseBitrateKbps(song.hr?.br);
+      const hrSr = Number(song.hr?.sr) || 0;
+      const sqBr = parseBitrateKbps(song.sq?.br);
+      const cdKbps = sqBr > 0 ? sqBr : 1000;
+      const priv = song.privilege;
+      const privLevel = typeof priv?.maxBrLevel === "string" ? priv.maxBrLevel.trim().toLowerCase() : "";
+      const privBlocksLossless =
+        (privLevel && (privLevel === "none" || privLevel === "standard" || privLevel === "higher" || privLevel === "exhigh")) ||
+        (Number(priv?.maxbr) > 0 && Number(priv.maxbr) < 999000);
+      const privBlocksHr = privBlocksLossless || privLevel === "lossless";
+      let hiresRank = 0;
+      let kbps = cdKbps;
+      if (!privBlocksHr && song.hr && song.hr.size !== 0 && (hrBr > 0 || hrSr >= 48000)) {
+        hiresRank = hrSr >= 88200 || hrBr >= 2400 ? 2 : 1;
+        kbps = hrBr > 0 ? hrBr : hiresRank === 2 ? 3000 : 1800;
+      } else if (!privBlocksLossless && sqBr >= NETEASE_SQ_HIRES_KBPS) {
+        hiresRank = 1;
+        kbps = sqBr;
+      }
       out.push({
         id: encodeId({ s: "gd", i: String(song.id), ...(duration ? { d: duration } : {}) }),
         title: String(song.name).trim(),
@@ -64,10 +84,12 @@ export async function searchGdNetease(q, ctx = null, { ignoreCircuit = false, en
         ...(artworkURL ? { artworkURL } : {}),
         ...(duration ? { duration } : {}),
         format: "flac",
-        audioQuality: "LOSSLESS",
+        audioQuality: hiresRank > 0 ? "HI_RES_LOSSLESS" : "LOSSLESS",
         _source: "gd",
         _tier: 2,
-        _kbps: 1000,
+        _kbps: kbps,
+        _cdKbps: cdKbps,
+        _hiresRank: hiresRank,
       });
     }
     if (out.length > 0) return out;

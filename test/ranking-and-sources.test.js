@@ -1780,3 +1780,357 @@ test("Phase 1: mirrorStats Edge Cache persistence, singleflight coalescing, VIP 
   }
 });
 
+test("search-time Hi-Res detection across gd/kw/kg, Hi-Res-first ranking in 24-bit mode, and Kuwo kxwa hires->flac fallback", async () => {
+  resetSourceMetrics();
+  const origFetch = globalThis.fetch;
+  try {
+    const flac96 = buildFlacHeader({ sampleRate: 96000, channels: 2, bitDepth: 24, totalSamples: 96000 * 210 });
+    const flac48 = buildFlacHeader({ sampleRate: 48000, channels: 2, bitDepth: 24, totalSamples: 48000 * 210 });
+
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("music.163.com/api/cloudsearch/pc")) {
+        const s = new URL(u).searchParams.get("s") || "";
+        if (s.includes("prism")) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              result: {
+                songCount: 2,
+                songs: [
+                  {
+                    id: 700001,
+                    name: "Prism Light",
+                    ar: [{ name: "Demo Artist" }],
+                    al: { name: "Prism" },
+                    dt: 210000,
+                    hr: null,
+                    sq: { br: 934470, sr: 44100 },
+                  },
+                  {
+                    id: 700002,
+                    name: "Prism Light (24-44)",
+                    ar: [{ name: "Demo Artist" }],
+                    al: { name: "Prism" },
+                    dt: 210000,
+                    hr: null,
+                    sq: { br: 1654000, sr: 44100 },
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (s.includes("nebula")) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              result: {
+                songCount: 1,
+                songs: [
+                  {
+                    id: 700003,
+                    name: "Nebula Echo",
+                    ar: [{ name: "Demo Artist" }],
+                    al: { name: "Nebula" },
+                    dt: 210000,
+                    hr: { br: 3200000, sr: 96000 },
+                    sq: { br: 980000, sr: 44100 },
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+      }
+      if (u.includes("search.kuwo.cn/r.s")) {
+        if (u.includes("prism")) {
+          return new Response(
+            "{'abslist':[{'DC_TARGETID':'710001','SONGNAME':'Prism Light','ARTIST':'Demo Artist','ALBUM':'Prism','DURATION':'210','FORMATS':'ALFLAC','MINFO':'level:ff,bitrate:2000,format:flac,size:38.94Mb'}]}",
+            { status: 200, headers: { "content-type": "text/plain" } },
+          );
+        }
+        if (u.includes("nebula")) {
+          return new Response(
+            "{'abslist':[{'DC_TARGETID':'710003','SONGNAME':'Nebula Echo','ARTIST':'Demo Artist','ALBUM':'Nebula','DURATION':'210','FORMATS':'HIRFLAC|ALFLAC','MINFO':'level:ff,bitrate:2000,format:flac,size:40.0Mb','N_MINFO':'level:hr,bitrate:4000,format:flac,size:82.0Mb;level:ff,bitrate:2000,format:flac,size:40.0Mb'}]}",
+            { status: 200, headers: { "content-type": "text/plain" } },
+          );
+        }
+      }
+      if (u.includes("mobiles.kugou.com/api/v3/search/song")) {
+        if (u.includes("prism")) {
+          return new Response(
+            JSON.stringify({
+              status: 1,
+              data: {
+                info: [
+                  {
+                    hash: "aa0011223344556677889900aabbcc01",
+                    sqhash: "sq0011223344556677889900aabbcc01",
+                    sqfilesize: 24_000_000,
+                    duration: 210,
+                    songname: "Prism Light",
+                    singername: "Demo Artist",
+                    album_name: "Prism",
+                    trans_param: { qualitymap: { attr1: 0x78230000 } }, // bit 28 (24/96) + 0x00030000
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (u.includes("nebula")) {
+          return new Response(
+            JSON.stringify({
+              status: 1,
+              data: {
+                info: [
+                  {
+                    hash: "aa0011223344556677889900aabbcc03",
+                    sqhash: "sq0011223344556677889900aabbcc03",
+                    sqfilesize: 24_000_000,
+                    duration: 210,
+                    songname: "Nebula Echo",
+                    singername: "Demo Artist",
+                    album_name: "Nebula",
+                    trans_param: { qualitymap: { attr1: 0x68200000 } }, // 16-bit only
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+      }
+      if (u.includes("yy.kxwa.top/lx/api/?source=kw&songmid=710003&quality=hires")) {
+        return new Response(
+          JSON.stringify({ code: 200, url: "https://bd-lv.kuwo.cn/hr/710003_24_96.flac", br: 3200 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u === "https://bd-lv.kuwo.cn/hr/710003_24_96.flac") {
+        return new Response(flac96, {
+          status: 206,
+          headers: { "content-type": "audio/flac", "content-range": "bytes 0-25/84000000" },
+        });
+      }
+      if (u.includes("yy.kxwa.top/lx/api/?source=kw&songmid=710001&quality=hires")) {
+        // Kuwo track without HIRFLAC returns encrypted Atmos on quality=hires -> must fall back to quality=flac!
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            quality: "atmos",
+            format: "mflac",
+            encrypted: 1,
+            url: "https://yy.kxwa.top/lx/api/kwdec.php?mid=710001",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("yy.kxwa.top/lx/api/?source=kw&songmid=710001&quality=flac")) {
+        return new Response(
+          JSON.stringify({ code: 200, url: "https://bd-lv.kuwo.cn/hr/710001_24_48.flac", br: 1850 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u === "https://bd-lv.kuwo.cn/hr/710001_24_48.flac") {
+        return new Response(flac48, {
+          status: 206,
+          headers: { "content-type": "audio/flac", "content-range": "bytes 0-25/48000000" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    // 1. Hi-Res mode: kg (24/96) > kw (24/44.1 via ff>=1400k) > gd (16/44.1), and _hiresRank is stripped from wire output.
+    const hiresSearch = await worker.fetch(
+      new Request("https://example.workers.dev/search?q=prism+light+demo+artist&title=Prism+Light&artist=Demo+Artist&quality=hires"),
+    );
+    assert.equal(hiresSearch.status, 200);
+    const hiresTracks = (await hiresSearch.json()).tracks;
+    assert.equal(decodeId(hiresTracks[0].id).s, "kg");
+    assert.equal(hiresTracks[0].audioQuality, "HI_RES_LOSSLESS");
+    assert.equal("_hiresRank" in hiresTracks[0], false);
+    assert.deepEqual(decodeId(hiresTracks[0].id).fb.map((f) => f.s), ["kw", "gd"]);
+    const gd2444 = hiresTracks.find((t) => decodeId(t.id).i === "700002");
+    assert.equal(gd2444?.audioQuality, "HI_RES_LOSSLESS");
+
+    // 2. Lossless (16-bit) mode on same track: fastest gd wins #0 despite kg/kw having 24-bit!
+    const cdSearch = await worker.fetch(
+      new Request("https://example.workers.dev/search?q=prism+light+demo+artist&title=Prism+Light&artist=Demo+Artist&quality=lossless"),
+    );
+    assert.equal(cdSearch.status, 200);
+    const cdTracks = (await cdSearch.json()).tracks;
+    assert.equal(decodeId(cdTracks[0].id).s, "gd");
+    assert.equal(cdTracks[0].audioQuality, "LOSSLESS");
+
+    // 3. When gd and kw both have 24/96 (hiresRank tie), faster gd wins #0 while 16-bit kg stays below.
+    const tieSearch = await worker.fetch(
+      new Request("https://example.workers.dev/search?q=nebula+echo+demo+artist&title=Nebula+Echo&artist=Demo+Artist&quality=auto&tier=HI_RES_LOSSLESS"),
+    );
+    assert.equal(tieSearch.status, 200);
+    const tieTracks = (await tieSearch.json()).tracks;
+    assert.equal(decodeId(tieTracks[0].id).s, "gd");
+    assert.equal(tieTracks[0].audioQuality, "HI_RES_LOSSLESS");
+    assert.deepEqual(decodeId(tieTracks[0].id).fb.map((f) => f.s), ["kw", "kg"]);
+    const kg16 = tieTracks.find((t) => decodeId(t.id).s === "kg");
+    assert.equal(kg16?.audioQuality, "LOSSLESS");
+  } finally {
+    globalThis.fetch = origFetch;
+    resetSourceMetrics();
+  }
+});
+
+test("Hi-Res audit hardening: corroboration/fine-rel guards, _cdKbps CD dedup, NetEase privilege/stub, Kuwo MINFO/mp3, and Kugou attr1=-1", async () => {
+  resetSourceMetrics();
+
+  // 1. Single-source outlier cut (120s, hiresRank=2) must NOT hijack corroborated studio cut (195s, hiresRank=0).
+  const outlierGuard = rankAndFilterTracks(
+    [
+      { id: encodeId({ s: "gd", i: "g-195", d: 195 }), title: "Starlight", artist: "Demo Artist", duration: 195, format: "flac", _source: "gd", _tier: 2, _kbps: 950, _cdKbps: 950, _hiresRank: 0 },
+      { id: encodeId({ s: "kw", i: "k-195", d: 195 }), title: "Starlight", artist: "Demo Artist", duration: 195, format: "flac", _source: "kw", _tier: 2, _kbps: 950, _cdKbps: 950, _hiresRank: 0 },
+      { id: encodeId({ s: "kg", i: "c-120", d: 120 }), title: "Starlight", artist: "Demo Artist", duration: 120, format: "flac", _source: "kg", _tier: 2, _kbps: 3200, _cdKbps: 950, _hiresRank: 2 },
+    ],
+    { q: "starlight demo artist", title: "Starlight", artist: "Demo Artist", preferFastCd: false },
+  );
+  assert.equal(decodeId(outlierGuard[0].id).i, "g-195");
+  assert.equal("_cdKbps" in outlierGuard[0], false);
+
+  // 2. Exact-title collab (rel=96, hiresRank=0) must NOT lose to rel=80 substring variant (hiresRank=2) in Hi-Res mode.
+  const fineRelGuard = rankAndFilterTracks(
+    [
+      { id: encodeId({ s: "gd", i: "g-canon", d: 210 }), title: "Starlight", artist: "Demo Artist, Guest", duration: 210, format: "flac", _source: "gd", _tier: 2, _kbps: 950, _cdKbps: 950, _hiresRank: 0 },
+      { id: encodeId({ s: "kg", i: "c-variant", d: 210 }), title: "Starlight (Piano Cover)", artist: "Demo Artist", duration: 210, format: "flac", _source: "kg", _tier: 2, _kbps: 3200, _cdKbps: 950, _hiresRank: 2 },
+    ],
+    { q: "starlight demo artist", title: "Starlight", artist: "Demo Artist", preferFastCd: false },
+  );
+  assert.equal(decodeId(fineRelGuard[0].id).i, "g-canon");
+
+  // 3. In CD mode (preferFastCd=true), canonical album row with hr (_kbps=3200, _cdKbps=910) must NOT be overwritten by a 950k compilation.
+  const cdDedup = rankAndFilterTracks(
+    [
+      { id: encodeId({ s: "gd", i: "g-album-hr", d: 210 }), title: "Starlight", artist: "Demo Artist", album: "Original Album", duration: 210, format: "flac", _source: "gd", _tier: 2, _kbps: 3200, _cdKbps: 910, _hiresRank: 2 },
+      { id: encodeId({ s: "gd", i: "g-comp-cd", d: 210 }), title: "Starlight", artist: "Demo Artist", album: "Hits Compilation", duration: 210, format: "flac", _source: "gd", _tier: 2, _kbps: 950, _cdKbps: 950, _hiresRank: 0 },
+    ],
+    { q: "starlight demo artist", title: "Starlight", artist: "Demo Artist", preferFastCd: true },
+  );
+  assert.equal(cdDedup.length, 1);
+  assert.equal(decodeId(cdDedup[0].id).i, "g-album-hr");
+
+  // 4. NetEase stub/privilege guards, Kuwo level:ff + size:0Mb + format:mp3 fallback, and Kugou attr1=-1 sentinel.
+  const origFetch = globalThis.fetch;
+  try {
+    const flac16 = buildFlacHeader({ sampleRate: 44100, channels: 2, bitDepth: 16, totalSamples: 44100 * 210 });
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("music.163.com/api/cloudsearch/pc")) {
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            result: {
+              songCount: 3,
+              songs: [
+                {
+                  id: 720001,
+                  name: "Edge Audit",
+                  ar: [{ name: "Demo Artist" }],
+                  al: { name: "Stub HR" },
+                  dt: 210000,
+                  hr: { br: 0, sr: 44100, size: 0 },
+                  sq: { br: 940000, sr: 44100 },
+                  privilege: { maxBrLevel: "lossless", maxbr: 999000, st: 0 },
+                },
+                {
+                  id: 720002,
+                  name: "Edge Audit Blocked",
+                  ar: [{ name: "Demo Artist" }],
+                  al: { name: "Blocked Priv" },
+                  dt: 210000,
+                  hr: { br: 3200000, sr: 96000, size: 80000000 },
+                  sq: { br: 1650000, sr: 44100 },
+                  privilege: { maxBrLevel: "exhigh", maxbr: 320000, st: 0 },
+                },
+                {
+                  id: 720003,
+                  name: "Edge Audit 2444",
+                  ar: [{ name: "Demo Artist" }],
+                  al: { name: "Real SQ 24/44.1" },
+                  dt: 210000,
+                  hr: null,
+                  sq: { br: 1650000, sr: 44100 },
+                  privilege: { maxBrLevel: "lossless", maxbr: 999000, st: -100 },
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("search.kuwo.cn/r.s")) {
+        return new Response(
+          "{'abslist':[{'DC_TARGETID':'721001','SONGNAME':'Edge Audit','ARTIST':'Demo Artist','ALBUM':'Zero HR','DURATION':'210','FORMATS':'HIRFLAC|ALFLAC','MINFO':'level:zp,bitrate:20000,format:flac,size:130.0Mb;level:ff,bitrate:2000,format:flac,size:24.0Mb','N_MINFO':'level:hr,bitrate:4000,format:flac,size:0Mb;level:ff,bitrate:2000,format:flac,size:24.0Mb'}]}",
+          { status: 200, headers: { "content-type": "text/plain" } },
+        );
+      }
+      if (u.includes("mobiles.kugou.com/api/v3/search/song")) {
+        return new Response(
+          JSON.stringify({
+            status: 1,
+            data: {
+              info: [
+                {
+                  hash: "ff0011223344556677889900aabbcc99",
+                  sqhash: "sq0011223344556677889900aabbcc99",
+                  sqfilesize: 24_000_000,
+                  duration: 210,
+                  songname: "Edge Audit",
+                  singername: "Demo Artist",
+                  album_name: "Sentinel",
+                  trans_param: { qualitymap: { attr1: -1 } },
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("yy.kxwa.top/lx/api/?source=kw&songmid=721001&quality=hires")) {
+        return new Response(
+          JSON.stringify({ code: 200, format: "mp3", url: "https://yy.kxwa.top/lx/api/kwplay.php?mid=721001&q=mp3" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("yy.kxwa.top/lx/api/?source=kw&songmid=721001&quality=flac")) {
+        return new Response(
+          JSON.stringify({ code: 200, format: "flac", br: 980, url: "https://bd-lv.kuwo.cn/edge/721001.flac" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u === "https://bd-lv.kuwo.cn/edge/721001.flac") {
+        return new Response(flac16, {
+          status: 206,
+          headers: { "content-type": "audio/flac", "content-range": "bytes 0-25/24000000" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    const edgeRes = await worker.fetch(
+      new Request("https://example.workers.dev/search?q=edge+audit+demo+artist&quality=hires"),
+    );
+    assert.equal(edgeRes.status, 200);
+    const edgeTracks = (await edgeRes.json()).tracks;
+    assert.equal(edgeTracks.find((t) => decodeId(t.id).i === "720001")?.audioQuality, "LOSSLESS");
+    assert.equal(edgeTracks.find((t) => decodeId(t.id).i === "720002")?.audioQuality, "LOSSLESS");
+    assert.equal(edgeTracks.find((t) => decodeId(t.id).i === "720003")?.audioQuality, "HI_RES_LOSSLESS");
+    assert.equal(edgeTracks.find((t) => decodeId(t.id).i === "721001")?.audioQuality, "LOSSLESS");
+    assert.equal(edgeTracks.find((t) => decodeId(t.id).s === "kg")?.audioQuality, "LOSSLESS");
+  } finally {
+    globalThis.fetch = origFetch;
+    resetSourceMetrics();
+  }
+});
+

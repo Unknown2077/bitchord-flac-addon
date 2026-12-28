@@ -1,7 +1,7 @@
 import {
   BROWSER_UA,
   CJK_CHAR_RE,
-  HIRES_KBPS_THRESHOLD,
+  KUWO_FF_HIRES_KBPS,
   LX_MUSIC_UA,
   MAX_KUWO_SEARCH_BYTES,
   consumeSubrequest,
@@ -230,6 +230,7 @@ export async function searchKuwo(q, ctx = null, { ignoreCircuit = false, env = n
     if (!rawId || !rawName) continue;
     const formats = String(item.FORMATS || "");
     const minfo = String(item.MINFO || "");
+    const nMinfo = String(item.N_MINFO || "");
     const hasFlac = /\b(?:AL|HIR|EX)?FLAC\b/i.test(formats) || /format:flac/i.test(minfo);
     if (!hasFlac) continue;
 
@@ -240,12 +241,27 @@ export async function searchKuwo(q, ctx = null, { ignoreCircuit = false, env = n
     const duration = durationSeconds(item.DURATION, { isMs: false });
     const artworkURL = buildKuwoArtworkUrl(item.web_albumpic_short) || buildKuwoArtworkUrl(item.hts_MVPIC);
 
-    let kbps = 950;
-    const sizeMatch = /format:flac,size:([\d.]+)\s*Mb/i.exec(minfo);
+    let ffKbps = 950;
+    const sizeMatch =
+      /level:ff,[^;]*format:flac,size:([\d.]+)\s*Mb/i.exec(minfo) ||
+      /format:flac,size:([\d.]+)\s*Mb/i.exec(minfo);
     if (sizeMatch && duration > 0) {
       const est = estimateKbps(Number(sizeMatch[1]) * 1024 * 1024, duration);
-      if (est > 0) kbps = est;
+      if (est > 0) ffKbps = est;
     }
+
+    const hrInfoText = `${nMinfo};${minfo}`;
+    const hrEntryMatch = /level:hr,bitrate:\d+,format:flac(?:,size:([\d.]+)\s*Mb)?/i.exec(hrInfoText);
+    const hrSizeMb = hrEntryMatch?.[1] != null ? Number(hrEntryMatch[1]) : NaN;
+    const hrZeroSize = Number.isFinite(hrSizeMb) && hrSizeMb <= 0;
+    const hasHirFlac = !hrZeroSize && (/\bHIRFLAC\b/i.test(formats) || Boolean(hrEntryMatch));
+    const hrKbps =
+      hasHirFlac && Number.isFinite(hrSizeMb) && hrSizeMb > 0 && duration > 0
+        ? estimateKbps(hrSizeMb * 1024 * 1024, duration)
+        : 0;
+
+    const hiresRank = hasHirFlac ? 2 : ffKbps >= KUWO_FF_HIRES_KBPS ? 1 : 0;
+    const kbps = hasHirFlac ? hrKbps || Math.max(ffKbps, 3000) : ffKbps;
 
     out.push({
       id: encodeId({ s: "kw", i: rawId, ...(duration ? { d: duration } : {}) }),
@@ -255,10 +271,12 @@ export async function searchKuwo(q, ctx = null, { ignoreCircuit = false, env = n
       ...(artworkURL ? { artworkURL } : {}),
       ...(duration ? { duration } : {}),
       format: "flac",
-      audioQuality: kbps >= HIRES_KBPS_THRESHOLD ? "HI_RES_LOSSLESS" : "LOSSLESS",
+      audioQuality: hiresRank > 0 ? "HI_RES_LOSSLESS" : "LOSSLESS",
       _source: "kw",
       _tier: 2,
       _kbps: kbps,
+      _cdKbps: ffKbps,
+      _hiresRank: hiresRank,
     });
   }
   return out;
