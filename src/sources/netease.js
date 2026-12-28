@@ -1,14 +1,16 @@
 import {
+  AUDIO_VIVID_PATH_RE,
   DEFAULT_GD_BASE,
   GD_HEADERS,
   LX_MUSIC_UA,
   MIN_LOSSLESS_FLAC_KBPS,
   NETEASE_HEADERS,
   NETEASE_SQ_HIRES_KBPS,
+  TTL_GD_URL_MS,
   consumeSubrequest,
 } from "../config.js";
-import { getCachedDirectDoc } from "../cache.js";
-import { isCircuitOpen, recordSourceLatency } from "../metrics.js";
+import { cached, deleteEdgeCache, deleteL1, getCachedDirectDoc, putEdgeCache, setL1 } from "../cache.js";
+import { isCircuitOpen, isMirrorCoolingDown, recordMirrorResult, recordSourceLatency } from "../metrics.js";
 import {
   classifyJsonMirrorFailure,
   fetchJsonWithStatus,
@@ -266,4 +268,103 @@ async function resolveGdNetease(
 
 export function getGdDoc(id, ctx, opts = {}) {
   return getCachedDirectDoc("gd", id, ctx, resolveGdNetease, opts);
+}
+
+function gdDolbyCacheKey(id) {
+  return `dolby:gd:v1:${encodeURIComponent(id)}`;
+}
+
+export function evictGdDolbyCache(id, edgeCacheEnabled, ctx, { markMiss = false } = {}) {
+  const key = gdDolbyCacheKey(id);
+  if (markMiss) {
+    const missVal = { miss: true };
+    setL1(key, missVal, TTL_GD_URL_MS);
+    if (edgeCacheEnabled) {
+      putEdgeCache(key, { __v: missVal, __exp: Date.now() + TTL_GD_URL_MS }, TTL_GD_URL_MS, ctx);
+    }
+    return;
+  }
+  deleteL1(key);
+  if (edgeCacheEnabled) deleteEdgeCache(key, ctx);
+}
+
+export function setCachedGdDolbyDoc(id, value, ctx, { edgeCacheEnabled = true } = {}) {
+  if (!value?.url) return;
+  const key = gdDolbyCacheKey(id);
+  setL1(key, value, TTL_GD_URL_MS);
+  if (edgeCacheEnabled) {
+    putEdgeCache(key, { __v: value, __exp: Date.now() + TTL_GD_URL_MS }, TTL_GD_URL_MS, ctx);
+  }
+}
+
+export async function getGdDolbyDoc(
+  id,
+  ctx,
+  { env = null, edgeCacheEnabled = true, bypassCache = false, signal = null } = {},
+) {
+  if (signal?.aborted || isCircuitOpen("gd") || isMirrorCoolingDown("gd", "bileizhen")) return null;
+  const encId = encodeURIComponent(id);
+  const fetchFresh = async () => {
+    if (signal?.aborted) return null;
+    const base = getNeteaseBileizhenBase(env);
+    consumeSubrequest(ctx);
+    const out = await resolveRedirectMirror(`${base}?id=${encId}&level=dolby`, base, {
+      timeoutMs: 2000,
+      signal,
+    });
+    if (out.aborted || signal?.aborted) return null;
+    if (out.href) {
+      // NetEase returns unplayable Audio Vivid (av3a) under /jd-audio-vivid/ when a track has no Dolby Atmos master.
+      if (AUDIO_VIVID_PATH_RE.test(out.href)) {
+        recordMirrorResult("gd", "bileizhen", out.ms, true, 200, { ctx });
+        return { miss: true };
+      }
+      if (isCleanUnencryptedAudio(null, out.href) && !/\.(?:mp3|aac|ogg|opus|flac)(\?|$)/i.test(out.href)) {
+        recordMirrorResult("gd", "bileizhen", out.ms, true, 200, { ctx });
+        return { url: out.href, _mirror: "bileizhen" };
+      }
+      recordMirrorResult("gd", "bileizhen", out.ms, true, 200, { ctx });
+      return { miss: true };
+    }
+    if (out.endpointBroken) {
+      recordMirrorResult("gd", "bileizhen", out.ms, false, out.status, { endpointBroken: true, ctx });
+      return null;
+    }
+    if (isRetryableUpstreamStatus(out.status)) {
+      recordMirrorResult("gd", "bileizhen", out.ms, false, out.status, { ctx });
+      return null;
+    }
+    if (out.catalogMiss) {
+      recordMirrorResult("gd", "bileizhen", out.ms, true, out.status || 200, { ctx });
+      return { miss: true };
+    }
+    recordMirrorResult("gd", "bileizhen", out.ms, false, out.status, { ctx });
+    return null;
+  };
+
+  if (bypassCache) {
+    const fresh = await fetchFresh();
+    if (fresh?.miss) {
+      evictGdDolbyCache(id, edgeCacheEnabled, ctx, { markMiss: true });
+      return null;
+    }
+    return fresh?.url ? { ...fresh, _fromCache: false } : null;
+  }
+
+  let fromCache = true;
+  const entry = await cached(
+    gdDolbyCacheKey(id),
+    TTL_GD_URL_MS,
+    () => {
+      fromCache = false;
+      return fetchFresh();
+    },
+    {
+      ctx,
+      edgeCacheEnabled,
+      shouldCache: (v) => Boolean(v && (v.url || v.miss)),
+    },
+  );
+  if (!entry || entry.miss || !entry.url) return null;
+  return { ...entry, _fromCache: fromCache };
 }

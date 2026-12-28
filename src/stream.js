@@ -1,4 +1,5 @@
 import {
+  DOLBY_ATMOS_WAIT_CAP_MS,
   HIRES_KBPS_THRESHOLD,
   MAX_EMBEDDED_FALLBACKS,
   MIN_HQ_LOSSY_KBPS,
@@ -17,18 +18,20 @@ import {
   evictDirectDocCache,
   isProbedDurationMismatch,
   probeDirectTrack,
+  probeDolbyTrack,
   streamResponse,
 } from "./media.js";
 import { isCircuitOpen } from "./metrics.js";
 import { getKgDoc } from "./sources/kugou.js";
 import { getKwDoc } from "./sources/kuwo.js";
-import { getGdDoc } from "./sources/netease.js";
+import { evictGdDolbyCache, getGdDoc, getGdDolbyDoc, setCachedGdDolbyDoc } from "./sources/netease.js";
 import {
   decodeId,
   getKugouBackupBase,
   isExplicitLossyUrl,
   isSafeUpstreamUrl,
   isValidSourceRef,
+  parseAtmosMode,
   parseQualityMode,
 } from "./utils.js";
 
@@ -175,12 +178,86 @@ function trackBackground(ctx, promise) {
   }
 }
 
+function makeLinkedController(parentSignal = null) {
+  const ctrl = new AbortController();
+  if (parentSignal) {
+    if (parentSignal.aborted) ctrl.abort();
+    else parentSignal.addEventListener("abort", () => ctrl.abort(), { once: true });
+  }
+  return ctrl;
+}
+
+async function resolveGdDolbyStream(
+  ref,
+  { expectedDuration = 0, signal = null, ctx, env, edgeCacheEnabled = true },
+) {
+  if (signal?.aborted || !isValidSourceRef(ref) || ref.s !== "gd") return null;
+  const checkDur = ref.d || expectedDuration || 0;
+
+  const evaluateAtmos = async (doc) => {
+    if (!doc?.url || !isSafeUpstreamUrl(doc.url)) return { result: null, retryExpired: false };
+    const probed = await probeDolbyTrack(ref.i, doc.url, {
+      timeoutMs: 2000,
+      durationSec: checkDur,
+      ctx,
+      edgeCacheEnabled,
+      signal,
+    });
+    if (signal?.aborted || probed?.status === "aborted") return { result: null, retryExpired: false };
+    if (probed?.status === "ok" && probed.info?.codec === "eac3-joc") {
+      if (isProbedDurationMismatch(checkDur, probed.info)) {
+        evictGdDolbyCache(ref.i, edgeCacheEnabled, ctx, { markMiss: true });
+        return { result: null, retryExpired: false };
+      }
+      return {
+        result: {
+          rank: 0,
+          isHiRes: false,
+          isAtmos: true,
+          source: "gd",
+          mirror: doc._mirror || "bileizhen",
+          probeStatus: "ok",
+          response: streamResponse(doc.url, probed.info),
+        },
+        retryExpired: false,
+      };
+    }
+    if (probed?.status === "not_found") {
+      evictGdDolbyCache(ref.i, edgeCacheEnabled, ctx);
+      return { result: null, retryExpired: Boolean(doc._fromCache) };
+    }
+    if (probed?.status === "mp4_lossy" || probed?.status === "lossy") {
+      evictGdDolbyCache(ref.i, edgeCacheEnabled, ctx, { markMiss: true });
+    }
+    return { result: null, retryExpired: false };
+  };
+
+  const doc = await getGdDolbyDoc(ref.i, ctx, { env, edgeCacheEnabled, signal });
+  if (!doc || signal?.aborted) return null;
+  const first = await evaluateAtmos(doc);
+  if (first.result || signal?.aborted) return first.result;
+  if (first.retryExpired && remainingSubrequests(ctx) >= 3) {
+    const freshDoc = await getGdDolbyDoc(ref.i, ctx, { env, edgeCacheEnabled, bypassCache: true, signal });
+    if (freshDoc?.url && freshDoc.url !== doc.url && !signal?.aborted) {
+      const second = await evaluateAtmos(freshDoc);
+      if (second.result) {
+        setCachedGdDolbyDoc(ref.i, { url: freshDoc.url, _mirror: freshDoc._mirror || "bileizhen" }, ctx, {
+          edgeCacheEnabled,
+        });
+      }
+      return second.result;
+    }
+  }
+  return null;
+}
+
 export async function handleStream(url, id, env, ctx, edgeCacheEnabled) {
   const startedAt = Date.now();
   const { preferFastCd, strictOnly } = parseQualityMode(
     url.searchParams.get("quality"),
     url.searchParams.get("tier"),
   );
+  const wantAtmos = !strictOnly && parseAtmosMode(url.searchParams.get("atmos"));
 
   const parsed = decodeId(id);
   if (!isValidSourceRef(parsed)) return emptyResponse(404);
@@ -202,8 +279,6 @@ export async function handleStream(url, id, env, ctx, edgeCacheEnabled) {
   const rawHedge = env?.STREAM_HEDGE_DELAY_MS;
   const parsedHedge = rawHedge != null && String(rawHedge).trim() !== "" ? Number(rawHedge) : NaN;
   const hedgeDelayMs = Number.isFinite(parsedHedge) ? Math.max(0, parsedHedge) : STREAM_SOURCE_HEDGE_DELAY_MS;
-  let best = null;
-  let startIdx = 0;
 
   const logAndReturn = (candidate, extra = {}) => {
     logEvent(env, {
@@ -220,135 +295,227 @@ export async function handleStream(url, id, env, ctx, edgeCacheEnabled) {
     return candidate.response;
   };
 
-  // Hedged cross-source failover: if source #0 stalls past hedgeDelayMs, launch source #1 in parallel and abort loser on win.
-  if (activeChain.length >= 2 && hedgeDelayMs > 0) {
-    const ref0 = activeChain[0];
-    const ref1 = activeChain[1];
-    const ctrl0 = new AbortController();
-    const p0 = resolveSingleStream(ref0, {
-      preferFastCd,
-      strictOnly,
-      hasFallback: true,
-      expectedDuration: ref0.d || primaryExpectedDur,
-      signal: ctrl0.signal,
-      ctx,
-      env,
-      edgeCacheEnabled,
-    });
-    const HEDGE_TICK = Symbol("stream_hedge");
-    const early0 = await raceWithTimeout(p0, hedgeDelayMs, HEDGE_TICK);
-    if (early0 !== HEDGE_TICK) {
-      if (early0?.rank === 1) return logAndReturn(early0, { chainIdx: 0 });
-      if (early0) best = early0;
-      startIdx = 1;
-    } else if (remainingSubrequests(ctx) >= 6 && streamDeadline - Date.now() >= 1200) {
-      const ctrl1 = new AbortController();
-      const p1 = resolveSingleStream(ref1, {
+  const resolveStereoChain = async (parentSignal = null) => {
+    let best = null;
+    let startIdx = 0;
+
+    // Hedged cross-source failover: if source #0 stalls past hedgeDelayMs, launch source #1 in parallel and abort loser on win.
+    if (activeChain.length >= 2 && hedgeDelayMs > 0 && !parentSignal?.aborted) {
+      const ref0 = activeChain[0];
+      const ref1 = activeChain[1];
+      const ctrl0 = makeLinkedController(parentSignal);
+      const p0 = resolveSingleStream(ref0, {
         preferFastCd,
         strictOnly,
-        hasFallback: activeChain.length > 2,
-        expectedDuration: ref1.d || primaryExpectedDur,
-        signal: ctrl1.signal,
+        hasFallback: true,
+        expectedDuration: ref0.d || primaryExpectedDur,
+        signal: ctrl0.signal,
         ctx,
         env,
         edgeCacheEnabled,
       });
-      startIdx = 2;
-      const tagged0 = p0.then((res) => ({ idx: 0, res }));
-      const tagged1 = p1.then((res) => ({ idx: 1, res }));
-      const firstDone = await Promise.race([tagged0, tagged1]);
-      // In Hi-Res mode, don't let a fast 16-bit fallback (#1) abort an in-flight primary (#0) that may return 24-bit.
-      const backup16VsPrimaryHiRes =
-        firstDone.idx === 1 && firstDone.res?.rank === 1 && !preferFastCd && !firstDone.res.isHiRes;
-      if (firstDone.res?.rank === 1 && !backup16VsPrimaryHiRes) {
-        const loserCtrl = firstDone.idx === 0 ? ctrl1 : ctrl0;
+      const HEDGE_TICK = Symbol("stream_hedge");
+      const early0 = await raceWithTimeout(p0, hedgeDelayMs, HEDGE_TICK);
+      if (parentSignal?.aborted) {
         try {
-          loserCtrl.abort();
+          ctrl0.abort();
         } catch {
           // ignore
         }
-        trackBackground(ctx, firstDone.idx === 0 ? p1 : p0);
-        return logAndReturn(firstDone.res, { chainIdx: firstDone.idx, hedged: true });
+        trackBackground(ctx, p0);
+        return null;
       }
-      if (firstDone.res && (!best || firstDone.res.rank < best.rank)) best = firstDone.res;
-
-      const rawSecondRem = Math.max(0, streamDeadline - Date.now() - 800);
-      const secondRem = backup16VsPrimaryHiRes ? Math.min(rawSecondRem, 2500) : rawSecondRem;
-      const SECOND_TIMEOUT = Symbol("second_stream_timeout");
-      const secondP = firstDone.idx === 0 ? tagged1 : tagged0;
-      const secondCtrl = firstDone.idx === 0 ? ctrl1 : ctrl0;
-      const secondDone =
-        secondRem >= 200 ? await raceWithTimeout(secondP, secondRem, SECOND_TIMEOUT) : SECOND_TIMEOUT;
-      if (secondDone === SECOND_TIMEOUT) {
-        try {
-          secondCtrl.abort();
-        } catch {
-          // ignore
+      if (early0 !== HEDGE_TICK) {
+        if (early0?.rank === 1) return { candidate: early0, extra: { chainIdx: 0 } };
+        if (early0) best = early0;
+        startIdx = 1;
+      } else if (remainingSubrequests(ctx) >= 6 && streamDeadline - Date.now() >= 1200) {
+        const ctrl1 = makeLinkedController(parentSignal);
+        const p1 = resolveSingleStream(ref1, {
+          preferFastCd,
+          strictOnly,
+          hasFallback: activeChain.length > 2,
+          expectedDuration: ref1.d || primaryExpectedDur,
+          signal: ctrl1.signal,
+          ctx,
+          env,
+          edgeCacheEnabled,
+        });
+        startIdx = 2;
+        const tagged0 = p0.then((res) => ({ idx: 0, res }));
+        const tagged1 = p1.then((res) => ({ idx: 1, res }));
+        const firstDone = await Promise.race([tagged0, tagged1]);
+        if (parentSignal?.aborted) {
+          try {
+            ctrl0.abort();
+            ctrl1.abort();
+          } catch {
+            // ignore
+          }
+          trackBackground(ctx, p0);
+          trackBackground(ctx, p1);
+          return null;
         }
-        trackBackground(ctx, secondP);
-      } else if (secondDone.res) {
-        if (secondDone.res.rank === 1 && (!backup16VsPrimaryHiRes || secondDone.res.isHiRes)) {
-          return logAndReturn(secondDone.res, { chainIdx: secondDone.idx, hedged: true });
+        // In Hi-Res mode, don't let a fast 16-bit fallback (#1) abort an in-flight primary (#0) that may return 24-bit.
+        const backup16VsPrimaryHiRes =
+          firstDone.idx === 1 && firstDone.res?.rank === 1 && !preferFastCd && !firstDone.res.isHiRes;
+        if (firstDone.res?.rank === 1 && !backup16VsPrimaryHiRes) {
+          const loserCtrl = firstDone.idx === 0 ? ctrl1 : ctrl0;
+          try {
+            loserCtrl.abort();
+          } catch {
+            // ignore
+          }
+          trackBackground(ctx, firstDone.idx === 0 ? p1 : p0);
+          return { candidate: firstDone.res, extra: { chainIdx: firstDone.idx, hedged: true } };
         }
-        if (!best || secondDone.res.rank < best.rank) best = secondDone.res;
-      }
-      if (best?.rank === 1) {
-        return logAndReturn(best, { chainIdx: firstDone.idx, hedged: true });
-      }
-    } else {
-      const res0 = await p0;
-      if (res0?.rank === 1) return logAndReturn(res0, { chainIdx: 0 });
-      if (res0) best = res0;
-      startIdx = 1;
-    }
-  }
+        if (firstDone.res && (!best || firstDone.res.rank < best.rank)) best = firstDone.res;
 
-  for (let i = startIdx; i < activeChain.length; i += 1) {
-    if (i > 0 && streamDeadline - Date.now() < 800) break;
-    const ref = activeChain[i];
-    const candidate = await resolveSingleStream(ref, {
-      preferFastCd,
-      strictOnly,
-      hasFallback: i < activeChain.length - 1,
-      expectedDuration: ref.d || primaryExpectedDur,
-      ctx,
-      env,
-      edgeCacheEnabled,
-    });
-    if (!candidate) continue;
-    if (candidate.rank === 1) return logAndReturn(candidate, { chainIdx: i });
-    if (!best || candidate.rank < best.rank) best = candidate;
-  }
-
-  if (!best && circuitSkipped.length > 0) {
-    const uniqueSkipped = [];
-    const seenBypassSrc = new Set();
-    for (const ref of circuitSkipped) {
-      if (seenBypassSrc.has(ref.s)) continue;
-      seenBypassSrc.add(ref.s);
-      uniqueSkipped.push(ref);
-      if (uniqueSkipped.length >= 2) break;
+        const rawSecondRem = Math.max(0, streamDeadline - Date.now() - 800);
+        const secondRem = backup16VsPrimaryHiRes ? Math.min(rawSecondRem, 2500) : rawSecondRem;
+        const SECOND_TIMEOUT = Symbol("second_stream_timeout");
+        const secondP = firstDone.idx === 0 ? tagged1 : tagged0;
+        const secondCtrl = firstDone.idx === 0 ? ctrl1 : ctrl0;
+        const secondDone =
+          secondRem >= 200 ? await raceWithTimeout(secondP, secondRem, SECOND_TIMEOUT) : SECOND_TIMEOUT;
+        if (parentSignal?.aborted) {
+          try {
+            secondCtrl.abort();
+          } catch {
+            // ignore
+          }
+          trackBackground(ctx, secondP);
+          return null;
+        }
+        if (secondDone === SECOND_TIMEOUT) {
+          try {
+            secondCtrl.abort();
+          } catch {
+            // ignore
+          }
+          trackBackground(ctx, secondP);
+        } else if (secondDone.res) {
+          if (secondDone.res.rank === 1 && (!backup16VsPrimaryHiRes || secondDone.res.isHiRes)) {
+            return { candidate: secondDone.res, extra: { chainIdx: secondDone.idx, hedged: true } };
+          }
+          if (!best || secondDone.res.rank < best.rank) best = secondDone.res;
+        }
+        if (best?.rank === 1) {
+          return { candidate: best, extra: { chainIdx: firstDone.idx, hedged: true } };
+        }
+      } else {
+        const res0 = await p0;
+        if (parentSignal?.aborted) return null;
+        if (res0?.rank === 1) return { candidate: res0, extra: { chainIdx: 0 } };
+        if (res0) best = res0;
+        startIdx = 1;
+      }
     }
-    for (let idx = 0; idx < uniqueSkipped.length; idx += 1) {
-      if (streamDeadline - Date.now() < 800) break;
-      const ref = uniqueSkipped[idx];
+
+    for (let i = startIdx; i < activeChain.length; i += 1) {
+      if (parentSignal?.aborted) return null;
+      if (i > 0 && streamDeadline - Date.now() < 800) break;
+      const ref = activeChain[i];
       const candidate = await resolveSingleStream(ref, {
         preferFastCd,
         strictOnly,
-        hasFallback: idx < uniqueSkipped.length - 1,
+        hasFallback: i < activeChain.length - 1,
         expectedDuration: ref.d || primaryExpectedDur,
-        ignoreCircuit: true,
+        signal: parentSignal,
         ctx,
         env,
         edgeCacheEnabled,
       });
       if (!candidate) continue;
-      if (candidate.rank === 1) return logAndReturn(candidate, { circuitBypass: true });
+      if (candidate.rank === 1) return { candidate, extra: { chainIdx: i } };
       if (!best || candidate.rank < best.rank) best = candidate;
     }
+
+    if (!best && circuitSkipped.length > 0 && !parentSignal?.aborted) {
+      const uniqueSkipped = [];
+      const seenBypassSrc = new Set();
+      for (const ref of circuitSkipped) {
+        if (seenBypassSrc.has(ref.s)) continue;
+        seenBypassSrc.add(ref.s);
+        uniqueSkipped.push(ref);
+        if (uniqueSkipped.length >= 2) break;
+      }
+      for (let idx = 0; idx < uniqueSkipped.length; idx += 1) {
+        if (parentSignal?.aborted || streamDeadline - Date.now() < 800) break;
+        const ref = uniqueSkipped[idx];
+        const candidate = await resolveSingleStream(ref, {
+          preferFastCd,
+          strictOnly,
+          hasFallback: idx < uniqueSkipped.length - 1,
+          expectedDuration: ref.d || primaryExpectedDur,
+          ignoreCircuit: true,
+          signal: parentSignal,
+          ctx,
+          env,
+          edgeCacheEnabled,
+        });
+        if (!candidate) continue;
+        if (candidate.rank === 1) return { candidate, extra: { circuitBypass: true } };
+        if (!best || candidate.rank < best.rank) best = candidate;
+      }
+    }
+
+    return best ? { candidate: best, extra: {} } : null;
+  };
+
+  const atmosRef = wantAtmos && remainingSubrequests(ctx) >= 6 ? activeChain.find((ref) => ref.s === "gd") : null;
+  if (atmosRef) {
+    const atmosCtrl = new AbortController();
+    const stereoCtrl = new AbortController();
+    const atmosPromise = resolveGdDolbyStream(atmosRef, {
+      expectedDuration: atmosRef.d || primaryExpectedDur,
+      signal: atmosCtrl.signal,
+      ctx,
+      env,
+      edgeCacheEnabled,
+    });
+    const stereoPromise = resolveStereoChain(stereoCtrl.signal);
+    const first = await Promise.race([
+      atmosPromise.then((res) => ({ kind: "atmos", res })),
+      stereoPromise.then((res) => ({ kind: "stereo", res })),
+    ]);
+
+    if (first.kind === "atmos") {
+      if (first.res) {
+        try {
+          stereoCtrl.abort();
+        } catch {
+          // ignore
+        }
+        trackBackground(ctx, stereoPromise);
+        return logAndReturn(first.res, { atmos: true });
+      }
+      const stereoRes = await stereoPromise;
+      if (stereoRes) return logAndReturn(stereoRes.candidate, stereoRes.extra);
+    } else {
+      const waitCap = first.res
+        ? Math.max(0, DOLBY_ATMOS_WAIT_CAP_MS - (Date.now() - startedAt))
+        : Math.max(0, streamDeadline - Date.now() - 800);
+      const ATMOS_TIMEOUT = Symbol("atmos_timeout");
+      const atmosRes =
+        waitCap >= 50 ? await raceWithTimeout(atmosPromise, waitCap, ATMOS_TIMEOUT) : ATMOS_TIMEOUT;
+      if (atmosRes === ATMOS_TIMEOUT) {
+        try {
+          atmosCtrl.abort();
+        } catch {
+          // ignore
+        }
+        trackBackground(ctx, atmosPromise);
+      } else if (atmosRes) {
+        return logAndReturn(atmosRes, { atmos: true });
+      }
+      if (first.res) return logAndReturn(first.res.candidate, first.res.extra);
+    }
+  } else {
+    const stereoRes = await resolveStereoChain(null);
+    if (stereoRes) return logAndReturn(stereoRes.candidate, stereoRes.extra);
   }
 
-  if (best) return logAndReturn(best);
   logEvent(env, {
     event: "stream",
     status: 404,
