@@ -1,13 +1,15 @@
 import {
   BROWSER_UA,
   CJK_CHAR_RE,
+  HQ_LOSSY_FORMAT_RE,
   KUWO_FF_HIRES_KBPS,
   LX_MUSIC_UA,
   MAX_KUWO_SEARCH_BYTES,
+  MIRROR_HEDGE_DELAY_MS,
   consumeSubrequest,
 } from "../config.js";
 import { getCachedDirectDoc } from "../cache.js";
-import { isCircuitOpen, recordSourceLatency } from "../metrics.js";
+import { isCircuitOpen, isMirrorCoolingDown, recordSourceLatency } from "../metrics.js";
 import {
   classifyJsonMirrorFailure,
   fetchJsonWithStatus,
@@ -301,7 +303,8 @@ async function resolveKuwo(
       const res = await fetchJsonWithStatus(url, timeout, { "user-agent": BROWSER_UA }, { signal });
       const payload = res.data?.data || res.data;
       const href = res.ok ? normalizeAudioHref(payload?.url) : "";
-      if (isCleanUnencryptedAudio(payload, href) && !isExplicitLossyUrl(href)) {
+      const fmt = String(payload?.format || "").trim().toLowerCase();
+      if (isCleanUnencryptedAudio(payload, href) && !isExplicitLossyUrl(href) && !HQ_LOSSY_FORMAT_RE.test(fmt)) {
         return { doc: buildKwDoc(href, payload?.br), status: res.status, ms: res.ms };
       }
       return { doc: null, ms: res.ms, ...classifyJsonMirrorFailure(res) };
@@ -311,37 +314,65 @@ async function resolveKuwo(
   const mirrors = [
     {
       name: "kxwa",
-      timeoutMs: hasFallback ? 2400 : 3200,
+      pinned: !preferFastCd && !isMirrorCoolingDown("kw", "kxwa"),
+      timeoutMs: preferFastCd ? (hasFallback ? 2400 : 3200) : hasFallback ? 2600 : 3600,
       run: async (timeout, signal) => {
         const t0 = Date.now();
         const base = getNeteaseKxwaBase(env);
-        const url = `${base}/?source=kw&songmid=${encId}&quality=flac`;
-        const res = await fetchJsonWithStatus(url, Math.min(timeout, 2200), { "user-agent": LX_MUSIC_UA }, { signal });
-        if (res.ok && res.data?.code === 200) {
-          const href = normalizeAudioHref(res.data?.url);
-          if (isCleanUnencryptedAudio(res.data, href) && !isExplicitLossyUrl(href)) {
-            if (/\/kwplay\.php(?:\?|$)/i.test(href)) {
-              const unwrapRem = timeout - (Date.now() - t0);
-              if (unwrapRem < 250) {
-                return { doc: null, status: 0, ms: Date.now() - t0, aborted: Boolean(signal?.aborted) };
+        const requestedQuality = preferFastCd ? "flac" : "hires";
+
+        const tryQuality = async (quality, budgetMs) => {
+          const url = `${base}/?source=kw&songmid=${encId}&quality=${quality}`;
+          const res = await fetchJsonWithStatus(
+            url,
+            Math.min(budgetMs, 2200),
+            { "user-agent": LX_MUSIC_UA },
+            { signal },
+          );
+          if (res.ok && res.data?.code === 200) {
+            const href = normalizeAudioHref(res.data?.url);
+            const fmt = String(res.data?.format || "").trim().toLowerCase();
+            if (isCleanUnencryptedAudio(res.data, href) && !isExplicitLossyUrl(href) && !HQ_LOSSY_FORMAT_RE.test(fmt)) {
+              if (/\/kwplay\.php(?:\?|$)/i.test(href)) {
+                const unwrapRem = timeout - (Date.now() - t0);
+                if (unwrapRem < 250) {
+                  return { doc: null, status: 0, ms: Date.now() - t0, aborted: Boolean(signal?.aborted) };
+                }
+                consumeSubrequest(ctx);
+                const unwrapped = await resolveRedirectMirror(href, base, {
+                  timeoutMs: unwrapRem,
+                  headers: { "user-agent": LX_MUSIC_UA },
+                  signal,
+                  maxHops: 2,
+                });
+                return redirectMirrorOutcome(unwrapped, (uHref) => buildKwDoc(uHref, res.data?.br), {
+                  data: res.data,
+                  requireNonLossy: true,
+                  elapsedMs: Date.now() - t0,
+                });
               }
-              consumeSubrequest(ctx);
-              const unwrapped = await resolveRedirectMirror(href, base, {
-                timeoutMs: unwrapRem,
-                headers: { "user-agent": LX_MUSIC_UA },
-                signal,
-                maxHops: 2,
-              });
-              return redirectMirrorOutcome(unwrapped, (uHref) => buildKwDoc(uHref, res.data?.br), {
-                data: res.data,
-                requireNonLossy: true,
-                elapsedMs: Date.now() - t0,
-              });
+              return { doc: buildKwDoc(href, res.data?.br), status: res.status, ms: Date.now() - t0 };
             }
-            return { doc: buildKwDoc(href, res.data?.br), status: res.status, ms: Date.now() - t0 };
+          }
+          return { doc: null, ms: Date.now() - t0, ...classifyJsonMirrorFailure(res) };
+        };
+
+        const first = await tryQuality(requestedQuality, timeout);
+        if (first.doc) return first;
+        // On non-HIRFLAC Kuwo tracks with Atmos (ZPGA501), kxwa quality=hires returns encrypted mflac; fall back to quality=flac.
+        if (requestedQuality === "hires" && first.catalogMiss && !signal?.aborted) {
+          const rem = timeout - (Date.now() - t0);
+          if (rem >= 350) {
+            consumeSubrequest(ctx);
+            const second = await tryQuality("flac", rem);
+            if (second.doc) return second;
+            if (!second.aborted && !second.endpointBroken && second.status === 0) {
+              return { ...first, ms: Date.now() - t0 };
+            }
+            return second;
           }
         }
-        return { doc: null, ms: Date.now() - t0, ...classifyJsonMirrorFailure(res) };
+        return first;
       },
     },
     jsonKuwoMirror("haitangw", getKuwoHaitangwBase(env), hasFallback ? 2400 : 3400),
@@ -350,6 +381,8 @@ async function resolveKuwo(
 
   return runMirrorPool("kw", mirrors, {
     totalBudgetMs,
+    // In Hi-Res mode, give kxwa (only HIRFLAC 24/96 mirror) headroom before hedging lossless-only haitangw.
+    hedgeDelayMs: preferFastCd ? MIRROR_HEDGE_DELAY_MS : 1800,
     maxMirrors: prewarm ? 2 : 0,
     allowLastResort: !prewarm,
     excludeMirrors,
