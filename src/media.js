@@ -431,6 +431,7 @@ export function buildProbedFlacResult(
     if (strictOnly && !isStrictFlac) return null;
     return {
       rank: isStrictFlac ? 1 : 2,
+      isHiRes: Boolean(probed.info.isHiRes),
       response: streamResponse(mediaHref, {
         ...probed.info,
         bitrate: probed.info.bitrate || fallbackBitrate || undefined,
@@ -449,6 +450,7 @@ export function buildProbedFlacResult(
   }
   return {
     rank: 3,
+    isHiRes: Boolean(unverifiedHiRes),
     response: streamResponse(mediaHref, {
       codec: "flac",
       container: "flac",

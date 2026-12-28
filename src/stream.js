@@ -257,7 +257,10 @@ export async function handleStream(url, id, env, ctx, edgeCacheEnabled) {
       const tagged0 = p0.then((res) => ({ idx: 0, res }));
       const tagged1 = p1.then((res) => ({ idx: 1, res }));
       const firstDone = await Promise.race([tagged0, tagged1]);
-      if (firstDone.res?.rank === 1) {
+      // In Hi-Res mode, don't let a fast 16-bit fallback (#1) abort an in-flight primary (#0) that may return 24-bit.
+      const backup16VsPrimaryHiRes =
+        firstDone.idx === 1 && firstDone.res?.rank === 1 && !preferFastCd && !firstDone.res.isHiRes;
+      if (firstDone.res?.rank === 1 && !backup16VsPrimaryHiRes) {
         const loserCtrl = firstDone.idx === 0 ? ctrl1 : ctrl0;
         try {
           loserCtrl.abort();
@@ -269,7 +272,8 @@ export async function handleStream(url, id, env, ctx, edgeCacheEnabled) {
       }
       if (firstDone.res && (!best || firstDone.res.rank < best.rank)) best = firstDone.res;
 
-      const secondRem = Math.max(0, streamDeadline - Date.now() - 800);
+      const rawSecondRem = Math.max(0, streamDeadline - Date.now() - 800);
+      const secondRem = backup16VsPrimaryHiRes ? Math.min(rawSecondRem, 2500) : rawSecondRem;
       const SECOND_TIMEOUT = Symbol("second_stream_timeout");
       const secondP = firstDone.idx === 0 ? tagged1 : tagged0;
       const secondCtrl = firstDone.idx === 0 ? ctrl1 : ctrl0;
@@ -283,10 +287,13 @@ export async function handleStream(url, id, env, ctx, edgeCacheEnabled) {
         }
         trackBackground(ctx, secondP);
       } else if (secondDone.res) {
-        if (secondDone.res.rank === 1) {
+        if (secondDone.res.rank === 1 && (!backup16VsPrimaryHiRes || secondDone.res.isHiRes)) {
           return logAndReturn(secondDone.res, { chainIdx: secondDone.idx, hedged: true });
         }
         if (!best || secondDone.res.rank < best.rank) best = secondDone.res;
+      }
+      if (best?.rank === 1) {
+        return logAndReturn(best, { chainIdx: firstDone.idx, hedged: true });
       }
     } else {
       const res0 = await p0;
