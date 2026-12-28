@@ -17,6 +17,9 @@ import { estimateKbps, isSafeUpstreamUrl, probeUrlFingerprint } from "./utils.js
 
 function qualityLabel(info, fallback = "Lossless · FLAC") {
   const codec = String(info.codec || "").toLowerCase();
+  if (codec === "eac3-joc" || info.audioMode === "DOLBY_ATMOS") {
+    return "Dolby Atmos";
+  }
   if (codec === "aac" || codec === "mp3" || codec === "opus" || codec === "ogg") {
     const label = codec.toUpperCase();
     return info.bitrate ? `High · ${info.bitrate} kbps ${label}` : `High · ${label}`;
@@ -98,22 +101,35 @@ export function parseFlacHeader(bytes, totalBytes = 0, fallbackDurationSec = 0) 
   };
 }
 
-function hasFourCC(bytes, fourcc) {
+function readU32BE(bytes, offset) {
+  return (
+    ((bytes[offset] << 24) >>> 0) +
+    (bytes[offset + 1] << 16) +
+    (bytes[offset + 2] << 8) +
+    bytes[offset + 3]
+  );
+}
+
+function findFourCCIndex(bytes, fourcc, start = 0) {
   const c0 = fourcc.charCodeAt(0);
   const c1 = fourcc.charCodeAt(1);
   const c2 = fourcc.charCodeAt(2);
   const c3 = fourcc.charCodeAt(3);
-  for (let i = 0; i <= bytes.length - 4; i += 1) {
+  for (let i = Math.max(0, start); i <= bytes.length - 4; i += 1) {
     if (
       bytes[i] === c0 &&
       bytes[i + 1] === c1 &&
       bytes[i + 2] === c2 &&
       bytes[i + 3] === c3
     ) {
-      return true;
+      return i;
     }
   }
-  return false;
+  return -1;
+}
+
+function hasFourCC(bytes, fourcc) {
+  return findFourCCIndex(bytes, fourcc) !== -1;
 }
 
 export function isMp4Header(bytes) {
@@ -129,12 +145,124 @@ export function isMp4Header(bytes) {
 
 export function detectMp4Codec(bytes) {
   if (!bytes || bytes.length < 8) return null;
+  if (hasFourCC(bytes, "av3a")) return "audio-vivid";
   if (hasFourCC(bytes, "ec-3") || hasFourCC(bytes, "dec3") || hasFourCC(bytes, "ac-4")) {
     return "eac3-joc";
   }
   if (hasFourCC(bytes, "alac")) return "alac";
   if (hasFourCC(bytes, "fLaC")) return "flac";
   if (hasFourCC(bytes, "mp4a") || hasFourCC(bytes, "Opus")) return "lossy";
+  return null;
+}
+
+function parseMp4MvhdDuration(bytes) {
+  let idx = findFourCCIndex(bytes, "mvhd", 4);
+  while (idx !== -1) {
+    const boxStart = idx - 4;
+    const boxSize = readU32BE(bytes, boxStart);
+    if (
+      boxSize >= 28 &&
+      boxStart + boxSize <= bytes.length &&
+      bytes[boxStart + 9] === 0 &&
+      bytes[boxStart + 10] === 0 &&
+      bytes[boxStart + 11] === 0
+    ) {
+      const version = bytes[boxStart + 8];
+      if (version === 0) {
+        const timescale = readU32BE(bytes, boxStart + 20);
+        const duration = readU32BE(bytes, boxStart + 24);
+        if (timescale > 0 && duration > 0 && duration !== 0xffffffff) {
+          const sec = Math.round(duration / timescale);
+          if (sec > 0 && sec <= 86400) return sec;
+        }
+      } else if (version === 1 && boxSize >= 40) {
+        const timescale = readU32BE(bytes, boxStart + 28);
+        const durHi = readU32BE(bytes, boxStart + 32);
+        const durLo = readU32BE(bytes, boxStart + 36);
+        const isUnknown = durHi === 0xffffffff && durLo === 0xffffffff;
+        const duration = durHi * 4294967296 + durLo;
+        if (!isUnknown && timescale > 0 && duration > 0) {
+          const sec = Math.round(duration / timescale);
+          if (sec > 0 && sec <= 86400) return sec;
+        }
+      }
+    }
+    idx = findFourCCIndex(bytes, "mvhd", idx + 4);
+  }
+  return 0;
+}
+
+// Parse ISO MP4 EC3SpecificBox ('dec3', ETSI TS 102 366 Annex F) and require the Dolby Atmos JOC extension flag.
+export function parseMp4DolbyAtmos(
+  bytes,
+  totalBytes = 0,
+  fallbackDurationSec = 0,
+  { requireFtyp = true, headDurationSec = 0 } = {},
+) {
+  if (!bytes || bytes.length < 18) return null;
+  if (requireFtyp && !isMp4Header(bytes)) return null;
+  if (hasFourCC(bytes, "av3a") || !hasFourCC(bytes, "ec-3")) return null;
+
+  let idx = findFourCCIndex(bytes, "dec3", 4);
+  while (idx !== -1) {
+    const boxStart = idx - 4;
+    const boxSize = readU32BE(bytes, boxStart);
+    const boxEnd = boxStart + boxSize;
+    if (boxSize >= 15 && boxEnd <= bytes.length) {
+      let pos = boxStart + 8;
+      const dataRateKbps = ((bytes[pos] << 8) | bytes[pos + 1]) >>> 3;
+      const numIndSub = (bytes[pos + 1] & 0x07) + 1;
+      pos += 2;
+
+      let sampleRate = 48000;
+      let validSubs = true;
+      for (let s = 0; s < numIndSub; s += 1) {
+        if (pos + 3 > boxEnd) {
+          validSubs = false;
+          break;
+        }
+        if (s === 0) {
+          const fscod = (bytes[pos] >> 6) & 0x03;
+          const bsid = (bytes[pos] >> 1) & 0x1f;
+          if (bsid !== 16) {
+            validSubs = false;
+            break;
+          }
+          sampleRate = fscod === 0 ? 48000 : fscod === 1 ? 44100 : fscod === 2 ? 32000 : 48000;
+        }
+        const numDepSub = (bytes[pos + 2] >> 1) & 0x0f;
+        pos += 3;
+        if (numDepSub > 0) {
+          if (pos + 1 > boxEnd) {
+            validSubs = false;
+            break;
+          }
+          pos += 1;
+        }
+      }
+
+      // Extension bytes (reserved 7 bits = 0, bit 0 flag_ec3_extension_type_a = 1, complexity_index_type_a > 0) confirm JOC Atmos.
+      if (validSubs && pos + 2 <= boxEnd && (bytes[pos] & 0xfe) === 0 && (bytes[pos] & 0x01) === 1 && bytes[pos + 1] > 0) {
+        const actualDurationSec = parseMp4MvhdDuration(bytes) || headDurationSec;
+        const durationSec = actualDurationSec || fallbackDurationSec;
+        const bitrate = dataRateKbps || estimateKbps(totalBytes, durationSec) || 768;
+        return {
+          codec: "eac3-joc",
+          container: "mp4",
+          mimeType: "audio/mp4",
+          audioMode: "DOLBY_ATMOS",
+          audioModes: ["DOLBY_ATMOS"],
+          sampleRate,
+          channels: 6,
+          bitrate,
+          ...(actualDurationSec ? { durationSec: actualDurationSec } : {}),
+          isHiRes: false,
+          isLossless: false,
+        };
+      }
+    }
+    idx = findFourCCIndex(bytes, "dec3", idx + 4);
+  }
   return null;
 }
 
@@ -167,7 +295,7 @@ function combinedSignal(timeoutMs, parentSignal) {
 
 export async function probeMedia(
   mediaUrl,
-  { timeoutMs = 3500, durationSec = 0, rangeBytes = 4095, signal = null, ctx = null } = {},
+  { timeoutMs = 3500, durationSec = 0, rangeBytes = 4095, allowDolbyAtmos = false, signal = null, ctx = null } = {},
 ) {
   const t0 = Date.now();
   if (signal?.aborted) return { status: "aborted", ms: 0 };
@@ -203,38 +331,78 @@ export async function probeMedia(
     const bytes = await readCappedBytes(res, cap);
 
     let ms = Date.now() - t0;
-    let flac = parseFlacHeader(bytes, totalBytes, durationSec);
-    if (flac) return { status: "ok", info: flac, totalBytes, ms };
+    if (!allowDolbyAtmos) {
+      let flac = parseFlacHeader(bytes, totalBytes, durationSec);
+      if (flac) return { status: "ok", info: flac, totalBytes, ms };
 
-    const id3Offset = getId3v2Offset(bytes);
-    if (id3Offset > 0 && id3Offset + 26 > bytes.length && (totalBytes === 0 || id3Offset + 22 <= totalBytes)) {
-      try {
-        consumeSubrequest(ctx);
-        const flacRes = await safeFetch(mediaUrl, {
-          headers: { range: `bytes=${id3Offset}-${id3Offset + 25}`, "user-agent": BROWSER_UA },
-          signal: combinedSignal(Math.min(timeoutMs, 2200), signal),
-        });
-        if (flacRes.status === 429) {
-          await flacRes.body?.cancel().catch(() => {});
-          return { status: "rate_limited", ms: Date.now() - t0 };
+      const id3Offset = getId3v2Offset(bytes);
+      if (id3Offset > 0 && id3Offset + 26 > bytes.length && (totalBytes === 0 || id3Offset + 22 <= totalBytes)) {
+        try {
+          consumeSubrequest(ctx);
+          const flacRes = await safeFetch(mediaUrl, {
+            headers: { range: `bytes=${id3Offset}-${id3Offset + 25}`, "user-agent": BROWSER_UA },
+            signal: combinedSignal(Math.min(timeoutMs, 2200), signal),
+          });
+          if (flacRes.status === 429) {
+            await flacRes.body?.cancel().catch(() => {});
+            return { status: "rate_limited", ms: Date.now() - t0 };
+          }
+          if (flacRes.status === 206) {
+            const flacBytes = await readCappedBytes(flacRes, 26);
+            ms = Date.now() - t0;
+            flac = parseFlacHeader(flacBytes, totalBytes, durationSec);
+            if (flac) return { status: "ok", info: flac, totalBytes, ms };
+          } else {
+            await flacRes.body?.cancel().catch(() => {});
+            return { status: "error", ms: Date.now() - t0 };
+          }
+        } catch {
+          return { status: signal?.aborted ? "aborted" : "error", ms: Date.now() - t0 };
         }
-        if (flacRes.status === 206) {
-          const flacBytes = await readCappedBytes(flacRes, 26);
-          ms = Date.now() - t0;
-          flac = parseFlacHeader(flacBytes, totalBytes, durationSec);
-          if (flac) return { status: "ok", info: flac, totalBytes, ms };
-        } else {
-          await flacRes.body?.cancel().catch(() => {});
-          return { status: "error", ms: Date.now() - t0 };
-        }
-      } catch {
-        return { status: signal?.aborted ? "aborted" : "error", ms: Date.now() - t0 };
       }
     }
 
     const kbps = estimateKbps(totalBytes, durationSec);
 
     if (isMp4Header(bytes) || contentType.includes("mp4") || contentType.includes("m4a")) {
+      if (allowDolbyAtmos) {
+        const atmosInfo = parseMp4DolbyAtmos(bytes, totalBytes, durationSec);
+        if (atmosInfo) {
+          return { status: "ok", info: atmosInfo, totalBytes, ms };
+        }
+        if (!hasFourCC(bytes, "av3a") && !hasFourCC(bytes, "dec3") && isMp4Header(bytes) && totalBytes > cap) {
+          try {
+            const tailCap = 32768;
+            const tailStart = Math.max(0, totalBytes - tailCap);
+            const headDurationSec = parseMp4MvhdDuration(bytes);
+            consumeSubrequest(ctx);
+            const tailRes = await safeFetch(mediaUrl, {
+              headers: { range: `bytes=${tailStart}-${totalBytes - 1}`, "user-agent": BROWSER_UA },
+              signal: combinedSignal(Math.min(timeoutMs, 2200), signal),
+            });
+            if (tailRes.status === 429) {
+              await tailRes.body?.cancel().catch(() => {});
+              return { status: "rate_limited", ms: Date.now() - t0 };
+            }
+            if (tailRes.status === 206 || tailRes.status === 200) {
+              const tailBytes = await readCappedBytes(tailRes, tailCap);
+              const tailAtmos = parseMp4DolbyAtmos(tailBytes, totalBytes, durationSec, {
+                requireFtyp: false,
+                headDurationSec,
+              });
+              if (tailAtmos) {
+                return { status: "ok", info: tailAtmos, totalBytes, ms: Date.now() - t0 };
+              }
+            } else {
+              await tailRes.body?.cancel().catch(() => {});
+              return { status: "error", ms: Date.now() - t0 };
+            }
+          } catch {
+            return { status: signal?.aborted ? "aborted" : "error", ms: Date.now() - t0 };
+          }
+        }
+        return { status: "mp4_lossy", totalBytes, ms };
+      }
       const classifyMp4 = (codec) => {
         if (codec === "alac" || codec === "flac") {
           return {
@@ -251,7 +419,7 @@ export async function probeMedia(
             },
           };
         }
-        if (codec === "lossy" || codec === "eac3-joc") {
+        if (codec === "lossy" || codec === "eac3-joc" || codec === "audio-vivid") {
           if (codec === "lossy" && kbps >= MIN_HQ_LOSSY_KBPS) {
             return {
               status: "hq_lossy",
@@ -329,7 +497,7 @@ function normalizeAudioMime(rawMime, codec = "flac") {
   if (m === "audio/x-flac") return "audio/flac";
   if (m && SAFE_AUDIO_CT_RE.test(m)) return rawMime.trim();
   const c = String(codec || "").toLowerCase();
-  if (c === "alac" || c === "aac" || c === "m4a" || c === "mp4") return "audio/mp4";
+  if (c === "alac" || c === "aac" || c === "m4a" || c === "mp4" || c === "eac3-joc") return "audio/mp4";
   if (c === "mp3") return "audio/mpeg";
   if (c === "ogg") return "audio/ogg";
   if (c === "opus") return "audio/opus";
@@ -344,14 +512,16 @@ export function streamResponse(url, info) {
   const rawBr = Number(info.bitrate) || 0;
   // BitChord normalizes bitrate > 3000 as bps (/1000). Always emit bps so Hi-Res (>3000 kbps) is never misread.
   const bitrateBps = rawBr > 0 ? (rawBr > 100000 ? Math.round(rawBr) : Math.round(rawBr * 1000)) : undefined;
+  const audioMode = info.audioMode || "STEREO";
+  const audioModes = Array.isArray(info.audioModes) && info.audioModes.length > 0 ? info.audioModes : [audioMode];
   return json({
     url,
     codec,
     container: info.container || "flac",
     manifest: "none",
     mimeType: normalizeAudioMime(info.mimeType, codec),
-    audioMode: "STEREO",
-    audioModes: ["STEREO"],
+    audioMode,
+    audioModes,
     isLossless,
     encrypted: false,
     quality: qualityLabel(info),
@@ -375,6 +545,28 @@ export function evictDirectDocCache(source, rawId, preferFastCd, edgeCacheEnable
   const streamKey = directDocCacheKey(source, rawId, preferFastCd);
   deleteL1(streamKey);
   if (edgeCacheEnabled) deleteEdgeCache(streamKey, ctx);
+}
+
+export async function probeDolbyTrack(
+  rawId,
+  mediaHref,
+  { timeoutMs = 2000, durationSec = 0, ctx, edgeCacheEnabled = true, signal = null },
+) {
+  if (signal?.aborted) return { status: "aborted", ms: 0 };
+  const fp = encodeURIComponent(probeUrlFingerprint(mediaHref));
+  return cached(
+    `probe:gd:dolby:v1:${encodeURIComponent(rawId)}:${fp}`,
+    TTL_GD_URL_MS,
+    async () => {
+      consumeSubrequest(ctx);
+      return probeMedia(mediaHref, { timeoutMs, durationSec, rangeBytes: 4095, allowDolbyAtmos: true, signal, ctx });
+    },
+    {
+      ctx,
+      edgeCacheEnabled,
+      shouldCache: (r) => r?.status === "ok" || r?.status === "mp4_lossy" || r?.status === "lossy",
+    },
+  );
 }
 
 export async function probeDirectTrack(

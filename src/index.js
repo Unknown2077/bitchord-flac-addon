@@ -14,7 +14,7 @@ import {
 import { normalizeAuthHost, parseBitChordAuthHosts, resetBitChordAuthCache, verifyBitChordAuth } from "./auth.js";
 import { extractBilingualTitle } from "./bridge.js";
 import { cached, cachedSwr, isEdgeCacheAvailable } from "./cache.js";
-import { detectMp4Codec, isMp4Header, parseFlacHeader, probeMedia } from "./media.js";
+import { detectMp4Codec, isMp4Header, parseFlacHeader, parseMp4DolbyAtmos, probeMedia } from "./media.js";
 import {
   getBenchmarkSnapshot,
   getMirrorSnapshot,
@@ -43,6 +43,7 @@ import {
   extractLeakedPackagingAsides,
   isSafeUpstreamUrl,
   isValidSourceRef,
+  parseAtmosMode,
   parseBitrateKbps,
   parseQualityMode,
   stripLeakedPackagingWords,
@@ -77,10 +78,12 @@ export {
   isSafeUpstreamUrl,
   isValidSourceRef,
   normalizeAuthHost,
+  parseAtmosMode,
   parseBitChordAuthHosts,
   parseBitrateKbps,
   parseFlacHeader,
   parseKuwoJson,
+  parseMp4DolbyAtmos,
   parseQualityMode,
   probeMedia,
   rankAndFilterTracks,

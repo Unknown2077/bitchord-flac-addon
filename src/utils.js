@@ -148,6 +148,11 @@ export function parseQualityMode(param, tier = "") {
   return { preferFastCd: true, strictOnly: false };
 }
 
+export function parseAtmosMode(param) {
+  const v = String(param || "").trim().toLowerCase();
+  return v === "auto" || v === "1" || v === "true" || v === "dolby" || v === "atmos";
+}
+
 export function durationSeconds(value, { isMs = null } = {}) {
   const n = Number(value) || 0;
   if (n <= 0) return 0;
