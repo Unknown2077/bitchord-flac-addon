@@ -1978,6 +1978,24 @@ test("search-time Hi-Res detection across gd/kw/kg, Hi-Res-first ranking in 24-b
     assert.deepEqual(decodeId(tieTracks[0].id).fb.map((f) => f.s), ["kw", "kg"]);
     const kg16 = tieTracks.find((t) => decodeId(t.id).s === "kg");
     assert.equal(kg16?.audioQuality, "LOSSLESS");
+
+    // 4. Kuwo kxwa quality=hires unlocks 24/96 directly on HIRFLAC track.
+    const kw96Id = encodeId({ s: "kw", i: "710003", d: 210 });
+    const kw96Res = await worker.fetch(new Request(`https://example.workers.dev/stream/${kw96Id}?quality=hires`));
+    assert.equal(kw96Res.status, 200);
+    const kw96Json = await kw96Res.json();
+    assert.equal(kw96Json.url, "https://bd-lv.kuwo.cn/hr/710003_24_96.flac");
+    assert.equal(kw96Json.bitDepth, 24);
+    assert.equal(kw96Json.sampleRate, 96000);
+
+    // 5. Kuwo kxwa quality=hires encrypted Atmos response falls back cleanly to quality=flac (24/48).
+    const kwFallbackId = encodeId({ s: "kw", i: "710001", d: 210 });
+    const kwFallbackRes = await worker.fetch(new Request(`https://example.workers.dev/stream/${kwFallbackId}?quality=hires`));
+    assert.equal(kwFallbackRes.status, 200);
+    const kwFallbackJson = await kwFallbackRes.json();
+    assert.equal(kwFallbackJson.url, "https://bd-lv.kuwo.cn/hr/710001_24_48.flac");
+    assert.equal(kwFallbackJson.bitDepth, 24);
+    assert.equal(kwFallbackJson.sampleRate, 48000);
   } finally {
     globalThis.fetch = origFetch;
     resetSourceMetrics();
@@ -2128,6 +2146,12 @@ test("Hi-Res audit hardening: corroboration/fine-rel guards, _cdKbps CD dedup, N
     assert.equal(edgeTracks.find((t) => decodeId(t.id).i === "720003")?.audioQuality, "HI_RES_LOSSLESS");
     assert.equal(edgeTracks.find((t) => decodeId(t.id).i === "721001")?.audioQuality, "LOSSLESS");
     assert.equal(edgeTracks.find((t) => decodeId(t.id).s === "kg")?.audioQuality, "LOSSLESS");
+
+    const kwMp3Fallback = await worker.fetch(
+      new Request(`https://example.workers.dev/stream/${encodeId({ s: "kw", i: "721001", d: 210 })}?quality=hires`),
+    );
+    assert.equal(kwMp3Fallback.status, 200);
+    assert.equal((await kwMp3Fallback.json()).url, "https://bd-lv.kuwo.cn/edge/721001.flac");
   } finally {
     globalThis.fetch = origFetch;
     resetSourceMetrics();

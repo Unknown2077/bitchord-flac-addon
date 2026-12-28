@@ -127,7 +127,7 @@ async function resolveKugou(
 
   const makeKxwaMirror = (name, base) => ({
     name,
-    timeoutMs: hasFallback ? 2600 : 3600,
+    timeoutMs: hasFallback ? 3400 : 4800,
     run: async (timeout, signal) => {
       const t0 = Date.now();
       const requestedQuality = preferFastCd ? "flac" : "hires";
@@ -144,7 +144,7 @@ async function resolveKugou(
       }
       const fail = classifyJsonMirrorFailure(res);
       // kxwa silently downgrades Kugou quality=hires to 128k MP3 when only 16-bit FLAC exists; retry quality=flac on catalog misses only.
-      if (requestedQuality === "hires" && fail.catalogMiss) {
+      if (requestedQuality === "hires" && fail.catalogMiss && !signal?.aborted) {
         const rem = timeout - (Date.now() - t0);
         if (rem >= 350) {
           const flacUrl = `${base}/?source=kg&songmid=${encId}&quality=flac`;
@@ -159,7 +159,11 @@ async function resolveKugou(
           if (flacDoc) {
             return { doc: flacDoc, status: resFlac.status, ms: Date.now() - t0 };
           }
-          return { doc: null, ms: Date.now() - t0, ...classifyJsonMirrorFailure(resFlac) };
+          const secondFail = classifyJsonMirrorFailure(resFlac);
+          if (!secondFail.aborted && !secondFail.endpointBroken && secondFail.status === 0) {
+            return { doc: null, ms: Date.now() - t0, ...fail };
+          }
+          return { doc: null, ms: Date.now() - t0, ...secondFail };
         }
       }
       return { doc: null, ms: Date.now() - t0, ...fail };
