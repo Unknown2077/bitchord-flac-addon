@@ -343,19 +343,19 @@ async function runCrossScriptBridgePass({
     const bridgeQuery = cleanSearchQuery(`${jpBridge.cjk} ${jpBridge.artist}`).slice(0, MAX_QUERY_LENGTH);
     const bridgeKey = encodeURIComponent(bridgeQuery.toLowerCase());
     const bGdPromise = cached(
-      `gd:${bridgeKey}`,
+      `gd:v2:${bridgeKey}`,
       TTL_SEARCH_FRESH_MS,
       () => safeList(() => searchGdNetease(bridgeQuery, ctx, { env })),
       { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
     );
     const bKwPromise = cached(
-      `kw:v5:${bridgeKey}`,
+      `kw:v6:${bridgeKey}`,
       TTL_SEARCH_FRESH_MS,
       () => safeList(() => searchKuwo(bridgeQuery, ctx, { env })),
       { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
     );
     const bKgPromise = cached(
-      `kg:v1:${bridgeKey}`,
+      `kg:v2:${bridgeKey}`,
       TTL_SEARCH_FRESH_MS,
       () => safeList(() => searchKugou(bridgeQuery, ctx, { env })),
       { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
@@ -515,8 +515,8 @@ export async function handleSearch(url, env, ctx, edgeCacheEnabled) {
   const titleKey = encodeURIComponent(title.toLowerCase());
   const artistKey = encodeURIComponent(artist.toLowerCase());
   const modeTag = `${preferFastCd ? "cd" : "hr"}-${strictOnly ? "st" : "hq"}`;
-  const searchCacheKey = `search:v17:${modeTag}:${key}:${titleKey}:${artistKey}`;
-  const emptyCacheKey = `search-empty:v17:${modeTag}:${key}:${titleKey}:${artistKey}`;
+  const searchCacheKey = `search:v18:${modeTag}:${key}:${titleKey}:${artistKey}`;
+  const emptyCacheKey = `search-empty:v18:${modeTag}:${key}:${titleKey}:${artistKey}`;
 
   if (getL1(emptyCacheKey) === true) {
     return json({ tracks: [] });
@@ -534,19 +534,19 @@ export async function handleSearch(url, env, ctx, edgeCacheEnabled) {
     TTL_SEARCH_STALE_MS,
     async () => {
       const gdPromise = cached(
-        `gd:${cjkKey}`,
+        `gd:v2:${cjkKey}`,
         TTL_SEARCH_FRESH_MS,
         () => safeList(() => searchGdNetease(cjkQuery, ctx, { env })),
         { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
       );
       const kwPromise = cached(
-        `kw:v5:${cjkKey}`,
+        `kw:v6:${cjkKey}`,
         TTL_SEARCH_FRESH_MS,
         () => safeList(() => searchKuwo(cjkQuery, ctx, { env })),
         { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
       );
       const kgPromise = cached(
-        `kg:v1:${cjkKey}`,
+        `kg:v2:${cjkKey}`,
         TTL_SEARCH_FRESH_MS,
         () => safeList(() => searchKugou(cjkQuery, ctx, { env })),
         { ctx, edgeCacheEnabled, shouldCache: (rows) => Array.isArray(rows) && rows.length > 0 },
@@ -561,8 +561,8 @@ export async function handleSearch(url, env, ctx, edgeCacheEnabled) {
 
       if (gd.length > 0) {
         fastCutoffUsed = true;
-        const kwGraceMs = !isCircuitOpen("kw") ? 1600 : SLOW_SOURCE_GRACE_MS;
-        const kgGraceMs = !isCircuitOpen("kg") ? 1400 : SLOW_SOURCE_GRACE_MS;
+        const kwGraceMs = !isCircuitOpen("kw") ? (preferFastCd ? 1600 : 2000) : SLOW_SOURCE_GRACE_MS;
+        const kgGraceMs = !isCircuitOpen("kg") ? (preferFastCd ? 1400 : 2000) : SLOW_SOURCE_GRACE_MS;
         [kw, kg] = await Promise.all([
           raceWithTimeout(kwPromise, kwGraceMs, []),
           raceWithTimeout(kgPromise, kgGraceMs, []),

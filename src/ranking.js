@@ -1,6 +1,7 @@
 import {
   EDITION_SUFFIX_RE,
   HARD_PENALTY_TAG_REGEXES,
+  HIRES_KBPS_THRESHOLD,
   MAX_EMBEDDED_FALLBACKS,
   MAX_FALLBACK_DURATION_DRIFT_SEC,
   MAX_SEARCH_RESULTS,
@@ -23,6 +24,18 @@ import {
 
 const ARTIST_PART_SPLIT_RE = /\s*(?:,|&|\/|、|\b(?:and|feat\.?|ft\.?|featuring|with|x)\b)\s*/i;
 const DOTTED_INITIALS_RE = /(?:^|[^\p{L}\p{N}])[\p{L}\p{N}](?:\.[\p{L}\p{N}])+\.?(?=$|[^\p{L}\p{N}])/u;
+
+function trackHiResRank(track) {
+  if (Number.isFinite(track?._hiresRank)) return track._hiresRank;
+  if (track?.audioQuality === "HI_RES_LOSSLESS" || (Number(track?._kbps) || 0) >= HIRES_KBPS_THRESHOLD) {
+    return 1;
+  }
+  return 0;
+}
+
+function trackCdKbps(track) {
+  return Number(track?._cdKbps) || Number(track?._kbps) || Infinity;
+}
 
 function splitArtistParts(raw) {
   const parts = [];
@@ -207,14 +220,18 @@ export function rankAndFilterTracks(
     const modeBucket = track._tier >= 6 ? "hq" : track.format === "flac" ? "flac" : "lossless";
     const key = `${track._source || ""}|${modeBucket}|${keyBase}|${durBucket}`;
     const existing = deduped.get(key);
-    const betterKbps =
+    const trackHiRes = trackHiResRank(track);
+    const existingHiRes = existing ? trackHiResRank(existing.track) : -1;
+    const betterQuality =
       preferFastCd && track._tier < 6
-        ? (track._kbps || Infinity) < (existing?.track._kbps || Infinity)
-        : (track._kbps || 0) > (existing?.track._kbps || 0);
+        ? trackCdKbps(track) < trackCdKbps(existing?.track)
+        : trackHiRes !== existingHiRes
+          ? trackHiRes > existingHiRes
+          : (track._kbps || 0) > (existing?.track._kbps || 0);
     if (
       !existing ||
       track._tier < existing.track._tier ||
-      (track._tier === existing.track._tier && betterKbps)
+      (track._tier === existing.track._tier && betterQuality)
     ) {
       deduped.set(key, item);
     }
@@ -306,6 +323,7 @@ export function rankAndFilterTracks(
       const isNonFlac = track.format === "flac" ? 0 : 1;
       const isLossyFallback = track._tier >= 6 ? 1 : 0;
       const missingDuration = duration > 0 ? 0 : 1;
+      const hiresRank = trackHiResRank(track);
       const enriched = {
         ...track,
         ...(artworkURL ? { artworkURL } : {}),
@@ -324,6 +342,7 @@ export function rankAndFilterTracks(
         isNonFlac,
         isLossyFallback,
         missingDuration,
+        hiresRank,
       };
     })
     .filter(({ rel }) => {
@@ -336,13 +355,24 @@ export function rankAndFilterTracks(
     if (a.isLossyFallback !== b.isLossyFallback) return a.isLossyFallback - b.isLossyFallback;
     if (a.isNonFlac !== b.isNonFlac) return a.isNonFlac - b.isNonFlac;
     if (a.missingDuration !== b.missingDuration) return a.missingDuration - b.missingDuration;
+    if (!preferFastCd) {
+      const aFineRel = Math.floor(a.rel / 10);
+      const bFineRel = Math.floor(b.rel / 10);
+      if (aFineRel !== bFineRel) return bFineRel - aFineRel;
+      const aCorrob = a.corroboratedSources > 1 ? 1 : 0;
+      const bCorrob = b.corroboratedSources > 1 ? 1 : 0;
+      if (aCorrob !== bCorrob) return bCorrob - aCorrob;
+      if (a.hiresRank !== b.hiresRank) return b.hiresRank - a.hiresRank;
+    }
     if (a.speedMs !== b.speedMs) return a.speedMs - b.speedMs;
     if (a.corroboratedSources !== b.corroboratedSources) return b.corroboratedSources - a.corroboratedSources;
     if (a.track._tier !== b.track._tier) return a.track._tier - b.track._tier;
-    if ((b.track._kbps || 0) !== (a.track._kbps || 0)) {
-      return preferFastCd && !a.isLossyFallback
-        ? (a.track._kbps || Infinity) - (b.track._kbps || Infinity)
-        : (b.track._kbps || 0) - (a.track._kbps || 0);
+    if (preferFastCd && !a.isLossyFallback) {
+      const aCd = trackCdKbps(a.track);
+      const bCd = trackCdKbps(b.track);
+      if (aCd !== bCd) return aCd - bCd;
+    } else if ((b.track._kbps || 0) !== (a.track._kbps || 0)) {
+      return (b.track._kbps || 0) - (a.track._kbps || 0);
     }
     if (b.rel !== a.rel) return b.rel - a.rel;
     if (a.corroboratedDrift !== b.corroboratedDrift) return a.corroboratedDrift - b.corroboratedDrift;
@@ -376,7 +406,7 @@ export function rankAndFilterTracks(
     : { asides: [], leakedWords: [] };
 
   return scored.slice(0, MAX_SEARCH_RESULTS).map(({ track, normTitle, primArtist, hasPenalty }) => {
-    const { _source, _tier, _kbps, ...wireTrack } = track;
+    const { _source, _tier, _kbps, _cdKbps, _hiresRank, ...wireTrack } = track;
     if (
       plainRequestedArtist &&
       wireTrack.artist &&
