@@ -24,7 +24,7 @@
 
 ## Features
 
-- **Verified Lossless FLAC Playback:** Probes binary `fLaC` `STREAMINFO` headers (sample rate, bit depth, channels, and actual duration) before serving playback, with a strict native `.flac`-only mode.
+- **Verified Lossless FLAC & Opt-In Dolby Atmos:** Probes binary `fLaC` `STREAMINFO` headers (sample rate, bit depth, channels, and actual duration) before serving playback, ranks known 24-bit and 24/96 Hi-Res releases first in 24-bit mode, supports BitChord's native `?atmos=auto` Dolby Atmos (`E-AC-3 JOC` verified via MP4 `dec3` JOC extension with automatic stereo FLAC fallback), and offers a strict native `.flac`-only mode.
 - **Multi-Source Failover & Hedged Mirror Racing:** Live per-source and per-mirror EWMA tracking, automatic cooldowns for broken/rate-limited mirrors, and staggered top-2 hedged racing route requests to the fastest healthy catalog while embedding duration-safe fallback chains (within 3 seconds of runtime).
 - **Canonical Studio Matching:** Matches exact `artist + title` pairs, demotes concatenated `"Artist - Title"` uploads, preserves Kuwo `SONGNAME` take markers, and penalizes Off-Vocal, Instrumental, Karaoke, Tribute, and TV-size cuts unless explicitly requested.
 - **Cross-Script CJK Bridging:** Automatically resolves romanized or translated queries to native CJK catalog releases for both `q+title+artist` and `q`-only BitChord clients, unifying mixed-script artist credits into shared failover chains.
@@ -114,9 +114,9 @@ Enabled out of the box and routed automatically by live latency and health:
 
 | Source | Lossless Tiers | Delivery | Notes |
 | --- | --- | --- | --- |
-| **NetEase** | 16-bit / 24-bit FLAC | Direct CDN | Metadata, artwork, and hedged multi-host non-CF resolver pool with per-mirror health tracking. |
-| **Kuwo** | 16-bit FLAC | Direct CDN | Independent catalog with cover artwork, `SONGNAME` take-marker preservation, and hedged multi-host resolver failover. |
-| **Kugou** | 16-bit / 24-bit FLAC | Direct CDN | Secondary direct-CDN FLAC catalog (`sqhash`-gated with 400px artwork and automatic `hires -> flac` fallback). |
+| **NetEase** | 16-bit / 24-bit FLAC · Dolby Atmos (`?atmos=auto`) | Direct CDN | Metadata, artwork, hedged multi-host non-CF resolver pool with per-mirror health tracking, and binary-verified `E-AC-3 JOC` Dolby Atmos when BitChord requests `atmos=auto`. |
+| **Kuwo** | 16-bit / 24-bit FLAC | Direct CDN | Independent catalog with cover artwork, `HIRFLAC` 24/96 & `24/48` resolution (`hires -> flac` fallback), `SONGNAME` take-marker preservation, and hedged multi-host failover. |
+| **Kugou** | 16-bit / 24-bit FLAC | Direct CDN | Direct-CDN FLAC catalog (`sqhash`-gated with 400px artwork, search-time `qualitymap` 24-bit / 24/96 detection, and automatic `hires -> flac` fallback). |
 
 ### Cross-Script Metadata Bridges *(Metadata Only)*
 
@@ -158,8 +158,8 @@ All defaults are documented in [.dev.vars.example](.dev.vars.example).
 | Endpoint | Description |
 | --- | --- |
 | `GET /manifest.json` | BitChord addon manifest (`ETag` + `304` supported). |
-| `GET /search?q=...&title=...&artist=...&quality=auto\|lossless\|hires\|strict&tier=...` | Speed-ranked lossless search with embedded duration-safe failover chains and top-2 background prewarming. |
-| `GET /stream/{id}?quality=auto\|lossless\|hires\|strict&tier=...` | Resolves and probes the best verified lossless stream URL. |
+| `GET /search?q=...&title=...&artist=...&quality=auto\|lossless\|hires\|strict&tier=...&atmos=auto` | Speed- and Hi-Res-ranked lossless search with embedded duration-safe failover chains and top-2 background prewarming. |
+| `GET /stream/{id}?quality=auto\|lossless\|hires\|strict&tier=...&atmos=auto` | Resolves and probes the best verified lossless FLAC (or `E-AC-3 JOC` Dolby Atmos when `atmos=auto`) stream URL. |
 | `GET /benchmark` | Live source ranking, per-mirror health/cooldown telemetry, and circuit-breaker status (`?probe=1` to actively test). |
 
 ## Development & Tests
