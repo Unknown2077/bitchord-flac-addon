@@ -1,8 +1,8 @@
 <div align="center">
 
-# Lossless FLAC Addon for BitChord
+# UNK77 Hi-Fi Addon for BitChord
 
-**Self-hosted Cloudflare Worker for fast, verified 16-bit and 24-bit Lossless FLAC streaming on BitChord.**
+**Self-hosted Hi-Res, Lossless, and Spatial Audio addon for BitChord on Cloudflare Workers.**
 
 [![CI](https://github.com/Unknown2077/bitchord-flac-addon/actions/workflows/ci.yml/badge.svg)](https://github.com/Unknown2077/bitchord-flac-addon/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/tag/Unknown2077/bitchord-flac-addon?label=version&style=flat-square&color=blue)](https://github.com/Unknown2077/bitchord-flac-addon/releases)
@@ -89,14 +89,16 @@ npm run deploy
    https://flac-unknown2077.your-subdomain.workers.dev/manifest.json
    ```
    *(If `ADDON_SECRET` is configured, use `https://flac-unknown2077.your-subdomain.workers.dev/YOUR_SECRET/manifest.json`.)*
-3. Choose a quality mode in BitChord's addon settings:
+3. Pick an **Audio Quality** mode in the addon settings (optional — defaults to **Auto**).
+
+### Quality Modes
 
 | Mode | Setting Value | Behavior |
 | --- | --- | --- |
-| **Auto (Follow BitChord Quality)** *(default)* | `auto` | Follows BitChord's requested `tier` (`HI_RES_LOSSLESS` -> 24-bit Hi-Res, `LOSSLESS` -> fast 16-bit FLAC with HQ fallback). |
-| **Fast 16-bit FLAC (HQ Fallback)** | `lossless` | Fastest CD-quality 16-bit FLAC; falls back to 320 kbps HQ only if lossless is unavailable. |
-| **Hi-Res 24-bit FLAC (HQ Fallback)** | `hires` | Prefers 24-bit / high-sample-rate FLAC when available, with 16-bit FLAC and HQ fallback. |
-| **Strict FLAC Only** | `strict` | Serves only verified native `.flac` files (`audio/flac`); never falls back to lossy audio. |
+| **Auto (Recommended)** *(default)* | `auto` | Follows BitChord's selected quality (`Hi-Res` -> 24-bit FLAC, `Lossless` -> 16-bit FLAC with HQ fallback). Supports Dolby Atmos when enabled in BitChord. |
+| **Lossless** | `lossless` | 16-bit CD-quality FLAC; falls back to 320 kbps HQ if lossless is unavailable. Supports Dolby Atmos when enabled in BitChord. |
+| **Hi-Res** | `hires` | Prefers 24-bit / high-sample-rate FLAC when available, with 16-bit FLAC and HQ fallback. Supports Dolby Atmos when enabled in BitChord. |
+| **Strict (No Lossy)** | `strict` | Serves only verified native `.flac` files (`audio/flac`); never falls back to lossy audio or Dolby Atmos. |
 
 ### 3. Updating Later
 
