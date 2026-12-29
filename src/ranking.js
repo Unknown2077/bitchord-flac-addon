@@ -90,8 +90,16 @@ function scoreArtistMatch(trackArtist, primTrackArtist, candidateArtist, rawTrac
   return aTokens.length ? Math.round((hits / aTokens.length) * 20) : 0;
 }
 
+const CLEAN_ASIDE_RE = /\bclean\b/i;
+const EXPLICIT_ASIDE_RE = /\bexplicit\b/i;
+const RADIO_EDIT_ASIDE_RE = /\bradio\s+edit\b/i;
+
+function hasAsideTag(rawTitle, baseTitle, re) {
+  return re.test(String(rawTitle || "")) && !re.test(String(baseTitle || ""));
+}
+
 export function relevanceScore(track, targetTitle, targetArtist, rawQuery, altArtist = "") {
-  const trackTitle = normalizeText(track.title);
+  const trackTitle = normalizeText(stripPackagingAsides(track.title));
   const trackArtist = normalizeText(track.artist);
   const trackAll = `${trackTitle} ${trackArtist}`.trim();
   const trackAllCompact = trackAll.replace(/\s+/g, "");
@@ -161,8 +169,9 @@ export function relevanceScore(track, targetTitle, targetArtist, rawQuery, altAr
     }
   }
 
-  const qLower = `${rawQuery} ${targetTitle}`.toLowerCase();
-  const tLower = `${track.title || ""} ${track.album || ""}`.toLowerCase();
+  const qLower = `${rawQuery} | ${targetTitle}`.toLowerCase();
+  const qArtistLower = `${qLower} | ${targetArtist || ""} | ${altArtist || ""}`.toLowerCase();
+  const tLower = `${track.title || ""} | ${track.album || ""}`.toLowerCase();
   for (const re of HARD_PENALTY_TAG_REGEXES) {
     if (re.test(tLower) && !re.test(qLower)) {
       score -= 45;
@@ -172,6 +181,15 @@ export function relevanceScore(track, targetTitle, targetArtist, rawQuery, altAr
     if (re.test(tLower) && !re.test(qLower)) {
       score -= 22;
     }
+  }
+  if (/\bpiano\b/i.test(String(track.artist || "")) && !/\bpiano\b/i.test(qArtistLower)) {
+    score -= 22;
+  }
+  if (hasAsideTag(track.title, trackTitle, CLEAN_ASIDE_RE) && !CLEAN_ASIDE_RE.test(qLower)) {
+    score -= 4;
+  }
+  if (hasAsideTag(track.title, trackTitle, RADIO_EDIT_ASIDE_RE) && !RADIO_EDIT_ASIDE_RE.test(qLower)) {
+    score -= 4;
   }
 
   return score;
@@ -188,23 +206,41 @@ export function rankAndFilterTracks(
     speedOf = getSourceScore,
   } = {},
 ) {
-  const qLower = `${q} ${title}`.toLowerCase();
+  const qLower = `${q} | ${title}`.toLowerCase();
+  const qArtistLower = `${qLower} | ${artist} | ${altArtist}`.toLowerCase();
   const prepared = candidates.map((track) => {
     const normTitle = normalizeText(track.title);
+    const baseTitle = normalizeText(stripPackagingAsides(track.title)) || normTitle;
     const primArtist = primaryArtist(track.artist);
-    const tLower = `${track.title || ""} ${track.album || ""}`.toLowerCase();
-    const hasPenalty = PENALTY_TAG_REGEXES.some((re) => re.test(tLower) && !re.test(qLower));
-    return { track, normTitle, primArtist, hasPenalty };
+    const tLower = `${track.title || ""} | ${track.album || ""}`.toLowerCase();
+    const hasPenalty =
+      PENALTY_TAG_REGEXES.some((re) => re.test(tLower) && !re.test(qLower)) ||
+      (/\bpiano\b/i.test(String(track.artist || "")) && !/\bpiano\b/i.test(qArtistLower));
+    const isCleanAside = hasAsideTag(track.title, baseTitle, CLEAN_ASIDE_RE);
+    const isExplicitAside = hasAsideTag(track.title, baseTitle, EXPLICIT_ASIDE_RE);
+    return { track, normTitle, baseTitle, primArtist, hasPenalty, isCleanAside, isExplicitAside };
   });
 
   const artByKey = new Map();
   const durByKey = new Map();
+  const rawDurationsByBase = new Map();
+  const seenRawDurationRef = new Set();
   for (const pass of [false, true]) {
-    for (const { track, normTitle, primArtist, hasPenalty } of prepared) {
+    for (const { track, normTitle, baseTitle, primArtist, hasPenalty, isCleanAside, isExplicitAside } of prepared) {
       if (!normTitle || hasPenalty !== pass) continue;
       const key = `${normTitle}|${primArtist}`;
       if (track.artworkURL && !artByKey.has(key)) artByKey.set(key, track.artworkURL);
       if (track.duration && !durByKey.has(key)) durByKey.set(key, track.duration);
+      if (!hasPenalty && track.duration > 0) {
+        const refKey = track.id ? `${track._source || ""}:${track.id}` : "";
+        if (!refKey || !seenRawDurationRef.has(refKey)) {
+          if (refKey) seenRawDurationRef.add(refKey);
+          const baseKey = `${baseTitle}|${primArtist}`;
+          const list = rawDurationsByBase.get(baseKey) ?? [];
+          list.push({ duration: track.duration, clean: isCleanAside, explicit: isExplicitAside });
+          rawDurationsByBase.set(baseKey, list);
+        }
+      }
     }
   }
 
@@ -248,13 +284,18 @@ export function rankAndFilterTracks(
     }
     set.add(artistKey);
   };
-  for (const { track, normTitle, primArtist, hasPenalty } of dedupedList) {
+  for (const { track, normTitle, baseTitle, primArtist, hasPenalty, isCleanAside, isExplicitAside } of dedupedList) {
     if (!normTitle) continue;
-    const keyBase = `${normTitle}|${primArtist}`;
+    const baseKey = `${baseTitle}|${primArtist}`;
     if (!hasPenalty && track._source) {
-      const list = sourcesBySong.get(keyBase) ?? [];
-      list.push({ source: track._source, duration: track.duration || 0 });
-      sourcesBySong.set(keyBase, list);
+      const list = sourcesBySong.get(baseKey) ?? [];
+      list.push({
+        source: track._source,
+        duration: track.duration || 0,
+        clean: isCleanAside,
+        explicit: isExplicitAside,
+      });
+      sourcesBySong.set(baseKey, list);
     }
 
     if (primArtist && normTitle !== primArtist) {
@@ -272,16 +313,21 @@ export function rankAndFilterTracks(
 
   const hasQueryFilter = Boolean(title || artist || tokenize(q).length);
   const scored = dedupedList
-    .map(({ track, normTitle, primArtist, hasPenalty }) => {
+    .map(({ track, normTitle, baseTitle, primArtist, hasPenalty, isCleanAside, isExplicitAside }) => {
       const keyBase = normTitle ? `${normTitle}|${primArtist}` : "";
+      const corrobKey = baseTitle ? `${baseTitle}|${primArtist}` : "";
       const artworkURL = track.artworkURL || (keyBase ? artByKey.get(keyBase) : undefined);
       const duration = track.duration || (keyBase ? durByKey.get(keyBase) : undefined);
       const rawDuration = track.duration || 0;
       let corroboratedSources = 1;
       let corroboratedDrift = Infinity;
-      if (keyBase) {
+      let corroboratedEntries = 1;
+      const versionCompatible = (entry) =>
+        !(isCleanAside && entry.explicit) && !(isExplicitAside && entry.clean);
+      if (corrobKey && !hasPenalty) {
         const matchedSources = new Set(track._source ? [track._source] : []);
-        for (const entry of sourcesBySong.get(keyBase) ?? []) {
+        for (const entry of sourcesBySong.get(corrobKey) ?? []) {
+          if (!versionCompatible(entry)) continue;
           if (rawDuration > 0) {
             if (entry.duration > 0) {
               const drift = Math.abs(rawDuration - entry.duration);
@@ -297,6 +343,16 @@ export function rankAndFilterTracks(
           }
         }
         corroboratedSources = Math.max(1, matchedSources.size);
+        if (rawDuration > 0) {
+          let entryHits = 0;
+          for (const entry of rawDurationsByBase.get(corrobKey) ?? []) {
+            if (!versionCompatible(entry)) continue;
+            if (Math.abs(rawDuration - entry.duration) <= MAX_FALLBACK_DURATION_DRIFT_SEC) {
+              entryHits += 1;
+            }
+          }
+          corroboratedEntries = Math.max(1, entryHits);
+        }
       }
       const siblingArtists = normTitle ? canonicalCombined.get(normTitle) : null;
       let isConcatenatedTitle = false;
@@ -332,12 +388,16 @@ export function rankAndFilterTracks(
       return {
         track: enriched,
         normTitle,
+        baseTitle,
         primArtist,
         hasPenalty,
+        isCleanAside,
+        isExplicitAside,
         rel,
         relBand,
         speedMs,
         corroboratedSources,
+        corroboratedEntries,
         corroboratedDrift,
         isNonFlac,
         isLossyFallback,
@@ -367,6 +427,8 @@ export function rankAndFilterTracks(
     if (a.speedMs !== b.speedMs) return a.speedMs - b.speedMs;
     if (a.corroboratedSources !== b.corroboratedSources) return b.corroboratedSources - a.corroboratedSources;
     if (a.track._tier !== b.track._tier) return a.track._tier - b.track._tier;
+    if (b.rel !== a.rel) return b.rel - a.rel;
+    if (a.corroboratedEntries !== b.corroboratedEntries) return b.corroboratedEntries - a.corroboratedEntries;
     if (preferFastCd && !a.isLossyFallback) {
       const aCd = trackCdKbps(a.track);
       const bCd = trackCdKbps(b.track);
@@ -374,17 +436,16 @@ export function rankAndFilterTracks(
     } else if ((b.track._kbps || 0) !== (a.track._kbps || 0)) {
       return (b.track._kbps || 0) - (a.track._kbps || 0);
     }
-    if (b.rel !== a.rel) return b.rel - a.rel;
     if (a.corroboratedDrift !== b.corroboratedDrift) return a.corroboratedDrift - b.corroboratedDrift;
     return 0;
   });
 
   const fallbacksBySong = new Map();
-  for (const { track, normTitle, primArtist } of scored) {
-    if (!track.id || !normTitle) continue;
+  for (const { track, normTitle, baseTitle, primArtist, hasPenalty, isCleanAside, isExplicitAside } of scored) {
+    if (!track.id || !baseTitle) continue;
     const dec = decodeId(track.id);
     if (!isValidSourceRef(dec)) continue;
-    const songKey = `${normTitle}|${primArtist}`;
+    const songKey = `${baseTitle}|${primArtist}`;
     const list = fallbacksBySong.get(songKey) ?? [];
     list.push({
       ref: {
@@ -393,6 +454,10 @@ export function rankAndFilterTracks(
         ...(dec.d ? { d: dec.d } : {}),
       },
       duration: track.duration || dec.d || 0,
+      normTitle,
+      hasPenalty,
+      clean: isCleanAside,
+      explicit: isExplicitAside,
     });
     fallbacksBySong.set(songKey, list);
   }
@@ -405,67 +470,77 @@ export function rankAndFilterTracks(
     ? extractLeakedPackagingAsides(title)
     : { asides: [], leakedWords: [] };
 
-  return scored.slice(0, MAX_SEARCH_RESULTS).map(({ track, normTitle, primArtist, hasPenalty }) => {
-    const { _source, _tier, _kbps, _cdKbps, _hiresRank, ...wireTrack } = track;
-    if (
-      plainRequestedArtist &&
-      wireTrack.artist &&
-      DOTTED_INITIALS_RE.test(wireTrack.artist) &&
-      normalizeText(wireTrack.artist) === plainRequestedArtist.norm
-    ) {
-      wireTrack.artist = plainRequestedArtist.raw;
-    }
-    if (
-      leakedPackagingAsides.length > 0 &&
-      !hasPenalty &&
-      strippedTargetNorm &&
-      normTitle === strippedTargetNorm &&
-      wireTrack.title
-    ) {
-      const artistOk =
-        !artist ||
-        scoreArtistMatch(
-          normalizeText(wireTrack.artist),
-          primaryArtist(wireTrack.artist),
-          artist,
-          wireTrack.artist,
-        ) >= 28;
-      const trackHasLeakedAside =
-        /[(\[（【][^()\[\]（）【】]*[)\]）】]/.test(wireTrack.title) &&
-        leakedPackagingWords.every((word) => new RegExp(`\\b${word}\\b`, "i").test(wireTrack.title));
-      const trackHasBareLeakedWord = leakedPackagingWords.some((word) =>
-        new RegExp(`\\b${word}\\b`, "i").test(stripPackagingAsides(wireTrack.title)),
-      );
-      if (artistOk && !trackHasLeakedAside && !trackHasBareLeakedWord) {
-        wireTrack.title = `${wireTrack.title} ${leakedPackagingAsides.join(" ")}`;
+  return scored
+    .slice(0, MAX_SEARCH_RESULTS)
+    .map(({ track, normTitle, baseTitle, primArtist, hasPenalty, isCleanAside, isExplicitAside }) => {
+      const { _source, _tier, _kbps, _cdKbps, _hiresRank, ...wireTrack } = track;
+      if (
+        plainRequestedArtist &&
+        wireTrack.artist &&
+        DOTTED_INITIALS_RE.test(wireTrack.artist) &&
+        normalizeText(wireTrack.artist) === plainRequestedArtist.norm
+      ) {
+        wireTrack.artist = plainRequestedArtist.raw;
       }
-    }
-    if (wireTrack.id && normTitle) {
-      const dec = decodeId(wireTrack.id);
-      if (isValidSourceRef(dec)) {
-        const src = dec.s;
-        const songKey = `${normTitle}|${primArtist}`;
-        const trackDur = wireTrack.duration || dec.d || 0;
-        const seenSrc = new Set([src]);
-        const seenRef = new Set([`${src}:${dec.i}`]);
-        const alts = [];
-        const rawCands = fallbacksBySong.get(songKey) ?? [];
-        const cands =
-          trackDur > 0
-            ? [...rawCands].sort((a, b) => {
-                const aHasDur = a.duration > 0 ? 0 : 1;
-                const bHasDur = b.duration > 0 ? 0 : 1;
-                return aHasDur - bHasDur;
-              })
-            : rawCands;
-        const tryAdd = (cand, requireNewSource) => {
-          const candSrc = cand.ref.s;
-          const refKey = `${candSrc}:${cand.ref.i}`;
-          if (seenRef.has(refKey)) return;
-          if (requireNewSource && seenSrc.has(candSrc)) return;
-          if (trackDur > 0 && cand.duration > 0 && Math.abs(trackDur - cand.duration) > MAX_FALLBACK_DURATION_DRIFT_SEC) {
-            return;
-          }
+      if (
+        leakedPackagingAsides.length > 0 &&
+        !hasPenalty &&
+        strippedTargetNorm &&
+        normTitle === strippedTargetNorm &&
+        wireTrack.title
+      ) {
+        const artistOk =
+          !artist ||
+          scoreArtistMatch(
+            normalizeText(wireTrack.artist),
+            primaryArtist(wireTrack.artist),
+            artist,
+            wireTrack.artist,
+          ) >= 28;
+        const trackHasLeakedAside =
+          /[(\[（【][^()\[\]（）【】]*[)\]）】]/.test(wireTrack.title) &&
+          leakedPackagingWords.every((word) => new RegExp(`\\b${word}\\b`, "i").test(wireTrack.title));
+        const trackHasBareLeakedWord = leakedPackagingWords.some((word) =>
+          new RegExp(`\\b${word}\\b`, "i").test(stripPackagingAsides(wireTrack.title)),
+        );
+        if (artistOk && !trackHasLeakedAside && !trackHasBareLeakedWord) {
+          wireTrack.title = `${wireTrack.title} ${leakedPackagingAsides.join(" ")}`;
+        }
+      }
+      if (wireTrack.id && baseTitle) {
+        const dec = decodeId(wireTrack.id);
+        if (isValidSourceRef(dec)) {
+          const src = dec.s;
+          const songKey = `${baseTitle}|${primArtist}`;
+          const trackDur = wireTrack.duration || dec.d || 0;
+          const seenSrc = new Set([src]);
+          const seenRef = new Set([`${src}:${dec.i}`]);
+          const alts = [];
+          const rawCands = fallbacksBySong.get(songKey) ?? [];
+          const cands = [...rawCands].sort((a, b) => {
+            const aPen = a.hasPenalty ? 1 : 0;
+            const bPen = b.hasPenalty ? 1 : 0;
+            if (aPen !== bPen) return aPen - bPen;
+            const aExact = a.normTitle === normTitle ? 0 : 1;
+            const bExact = b.normTitle === normTitle ? 0 : 1;
+            if (aExact !== bExact) return aExact - bExact;
+            if (trackDur > 0) {
+              const aHasDur = a.duration > 0 ? 0 : 1;
+              const bHasDur = b.duration > 0 ? 0 : 1;
+              return aHasDur - bHasDur;
+            }
+            return 0;
+          });
+          const tryAdd = (cand, requireNewSource) => {
+            const candSrc = cand.ref.s;
+            const refKey = `${candSrc}:${cand.ref.i}`;
+            if (seenRef.has(refKey)) return;
+            if (requireNewSource && seenSrc.has(candSrc)) return;
+            if (!hasPenalty && cand.hasPenalty) return;
+            if ((isCleanAside && cand.explicit) || (isExplicitAside && cand.clean)) return;
+            if (trackDur > 0 && cand.duration > 0 && Math.abs(trackDur - cand.duration) > MAX_FALLBACK_DURATION_DRIFT_SEC) {
+              return;
+            }
           const candidateAlts = [...alts, cand.ref];
           if (encodeId({ ...dec, fb: candidateAlts }).length > MAX_TRACK_ID_LENGTH) {
             return;

@@ -28,7 +28,7 @@ import {
   matchesExactCjkArtist,
 } from "./bridge.js";
 import { probeDirectTrack } from "./media.js";
-import { getBenchmarkSnapshot, isCircuitOpen } from "./metrics.js";
+import { getBenchmarkSnapshot, getSearchFailureSeq, isCircuitOpen } from "./metrics.js";
 import { rankAndFilterTracks, relevanceScore } from "./ranking.js";
 import { getKgDoc, searchKugou } from "./sources/kugou.js";
 import { getKwDoc, searchKuwo } from "./sources/kuwo.js";
@@ -515,8 +515,8 @@ export async function handleSearch(url, env, ctx, edgeCacheEnabled) {
   const titleKey = encodeURIComponent(title.toLowerCase());
   const artistKey = encodeURIComponent(artist.toLowerCase());
   const modeTag = `${preferFastCd ? "cd" : "hr"}-${strictOnly ? "st" : "hq"}`;
-  const searchCacheKey = `search:v18:${modeTag}:${key}:${titleKey}:${artistKey}`;
-  const emptyCacheKey = `search-empty:v18:${modeTag}:${key}:${titleKey}:${artistKey}`;
+  const searchCacheKey = `search:v19:${modeTag}:${key}:${titleKey}:${artistKey}`;
+  const emptyCacheKey = `search-empty:v19:${modeTag}:${key}:${titleKey}:${artistKey}`;
 
   if (getL1(emptyCacheKey) === true) {
     return json({ tracks: [] });
@@ -525,6 +525,7 @@ export async function handleSearch(url, env, ctx, edgeCacheEnabled) {
   let skipSearchCache = false;
   let didFastCutoff = false;
   let didBridge = false;
+  let hadTransientSearchFailure = false;
   const rankAll = (gdRows, kwRows, kgRows) =>
     rankCatalogRows(gdRows, kwRows, kgRows, { bilingual, effectiveQuery, title, artist, preferFastCd });
 
@@ -533,6 +534,7 @@ export async function handleSearch(url, env, ctx, edgeCacheEnabled) {
     TTL_SEARCH_FRESH_MS,
     TTL_SEARCH_STALE_MS,
     async () => {
+      const failSeqBefore = getSearchFailureSeq();
       const gdPromise = cached(
         `gd:v2:${cjkKey}`,
         TTL_SEARCH_FRESH_MS,
@@ -553,6 +555,9 @@ export async function handleSearch(url, env, ctx, edgeCacheEnabled) {
       );
 
       const hadOpenCircuit = isCircuitOpen("gd") || isCircuitOpen("kw") || isCircuitOpen("kg");
+      const TIMED_OUT = Symbol("timed_out");
+      let kwSettled = false;
+      let kgSettled = false;
 
       let gd = await gdPromise;
       let kw = [];
@@ -563,12 +568,23 @@ export async function handleSearch(url, env, ctx, edgeCacheEnabled) {
         fastCutoffUsed = true;
         const kwGraceMs = !isCircuitOpen("kw") ? (preferFastCd ? 1600 : 2000) : SLOW_SOURCE_GRACE_MS;
         const kgGraceMs = !isCircuitOpen("kg") ? (preferFastCd ? 1400 : 2000) : SLOW_SOURCE_GRACE_MS;
-        [kw, kg] = await Promise.all([
-          raceWithTimeout(kwPromise, kwGraceMs, []),
-          raceWithTimeout(kgPromise, kgGraceMs, []),
+        const [kwRace, kgRace] = await Promise.all([
+          raceWithTimeout(kwPromise, kwGraceMs, TIMED_OUT),
+          raceWithTimeout(kgPromise, kgGraceMs, TIMED_OUT),
         ]);
+        if (kwRace !== TIMED_OUT) {
+          kw = kwRace;
+          kwSettled = true;
+        }
+        if (kgRace !== TIMED_OUT) {
+          kg = kgRace;
+          kgSettled = true;
+        }
+        if (kwSettled && kgSettled) fastCutoffUsed = false;
       } else {
         [kw, kg] = await Promise.all([kwPromise, kgPromise]);
+        kwSettled = true;
+        kgSettled = true;
       }
 
       let initialRanked = rankAll(gd, kw, kg);
@@ -576,13 +592,19 @@ export async function handleSearch(url, env, ctx, edgeCacheEnabled) {
         ? relevanceScore(initialRanked[0], title, artist, effectiveQuery)
         : 0;
       if (fastCutoffUsed && (initialRanked.length === 0 || topInitialRel < 70)) {
-        const [fullKw, fullKg] = await Promise.all([
-          kw.length > 0 ? kw : raceWithTimeout(kwPromise, 3200, []),
-          kg.length > 0 ? kg : raceWithTimeout(kgPromise, 2600, []),
+        const [kwRace2, kgRace2] = await Promise.all([
+          kwSettled ? kw : raceWithTimeout(kwPromise, 3200, TIMED_OUT),
+          kgSettled ? kg : raceWithTimeout(kgPromise, 2600, TIMED_OUT),
         ]);
-        if (fullKw.length > kw.length) kw = fullKw;
-        if (fullKg.length > kg.length) kg = fullKg;
-        if (initialRanked.length === 0) fastCutoffUsed = false;
+        if (kwRace2 !== TIMED_OUT) {
+          if (kwRace2.length > kw.length) kw = kwRace2;
+          kwSettled = true;
+        }
+        if (kgRace2 !== TIMED_OUT) {
+          if (kgRace2.length > kg.length) kg = kgRace2;
+          kgSettled = true;
+        }
+        if (kwSettled && kgSettled) fastCutoffUsed = false;
         initialRanked = rankAll(gd, kw, kg);
         topInitialRel = initialRanked.length
           ? relevanceScore(initialRanked[0], title, artist, effectiveQuery)
@@ -642,6 +664,10 @@ export async function handleSearch(url, env, ctx, edgeCacheEnabled) {
         initialRanked = rankAll(gd, kw, kg);
       }
 
+      if (ctx?._searchFailed || getSearchFailureSeq() > failSeqBefore) {
+        hadTransientSearchFailure = true;
+      }
+
       didFastCutoff = fastCutoffUsed;
       if (fastCutoffUsed && ctx && typeof ctx.waitUntil === "function") {
         ctx.waitUntil(
@@ -669,7 +695,7 @@ export async function handleSearch(url, env, ctx, edgeCacheEnabled) {
 
   const anySourceDegraded = isCircuitOpen("gd") || isCircuitOpen("kw") || isCircuitOpen("kg");
   if (tracks.length === 0) {
-    if (!anySourceDegraded && !skipSearchCache && !didFastCutoff) {
+    if (!anySourceDegraded && !hadTransientSearchFailure && !skipSearchCache && !didFastCutoff) {
       setL1(emptyCacheKey, true, TTL_EMPTY_SEARCH_MS);
     }
   } else {

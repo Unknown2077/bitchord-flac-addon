@@ -15,6 +15,7 @@ import {
   durationSeconds,
   encodeId,
   estimateKbps,
+  foldLatinDiacritics,
   getKugouBackupBase,
   getKugouKxwaBase,
   getKugouSearchUrl,
@@ -46,8 +47,13 @@ export async function searchKugou(q, ctx = null, { ignoreCircuit = false, env = 
   if (!q || (!ignoreCircuit && isCircuitOpen("kg"))) return [];
   const base = getKugouSearchUrl(env);
   const sep = base.includes("?") ? "&" : "?";
+  const keyword = foldLatinDiacritics(q)
+    .replace(/,\s*/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!keyword) return [];
   // Kugou mobile search requires %20-encoded spaces (URLSearchParams '+' breaks matching).
-  const url = `${base}${sep}format=json&keyword=${encodeURIComponent(q)}&page=1&pagesize=10`;
+  const url = `${base}${sep}format=json&keyword=${encodeURIComponent(keyword)}&page=1&pagesize=10`;
   consumeSubrequest(ctx);
   const res = await fetchJsonWithStatus(url, 3200, { "user-agent": BROWSER_UA });
   const apiOk = res.data?.status === 1 || (res.data?.status === undefined && !Number(res.data?.errcode));

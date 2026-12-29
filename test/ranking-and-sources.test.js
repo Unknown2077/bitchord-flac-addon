@@ -2158,3 +2158,121 @@ test("Hi-Res audit hardening: corroboration/fine-rel guards, _cdKbps CD dedup, N
   }
 });
 
+test("DJ compilation albums and single-entry duration outliers never outrank canonical studio cuts in CD mode", () => {
+  resetSourceMetrics();
+
+  // 1. X-Mix DJ compilation (319s, lower _cdKbps=992) must be penalized below canonical studio cut (250s, _cdKbps=1023).
+  const xmixRanked = rankAndFilterTracks(
+    [
+      { id: encodeId({ s: "kw", i: "247192233", d: 319 }), title: "The Monster", artist: "Eminem, Rihanna", album: "X-Mix Chartbusters 100", duration: 319, format: "flac", _source: "kw", _tier: 2, _kbps: 992, _cdKbps: 992, _hiresRank: 0 },
+      { id: encodeId({ s: "kw", i: "22845634", d: 250 }), title: "The Monster", artist: "Eminem, Rihanna", album: "The Monster", duration: 250, format: "flac", _source: "kw", _tier: 2, _kbps: 1023, _cdKbps: 1023, _hiresRank: 0 },
+    ],
+    { q: "the monster eminem", preferFastCd: true },
+  );
+  assert.equal(decodeId(xmixRanked[0].id).i, "22845634");
+
+  // 2. Even without a DJ album tag, a lone 319s outlier (992 kbps) must not outrank a canonical 250s cut backed by multiple releases (1023/1027 kbps).
+  const consensusRanked = rankAndFilterTracks(
+    [
+      { id: encodeId({ s: "kw", i: "outlier-319", d: 319 }), title: "The Monster", artist: "Eminem, Rihanna", album: "Greatest Hits", duration: 319, format: "flac", _source: "kw", _tier: 2, _kbps: 992, _cdKbps: 992, _hiresRank: 0 },
+      { id: encodeId({ s: "kw", i: "canon-250-a", d: 250 }), title: "The Monster", artist: "Eminem, Rihanna", album: "The Monster", duration: 250, format: "flac", _source: "kw", _tier: 2, _kbps: 1023, _cdKbps: 1023, _hiresRank: 0 },
+      { id: encodeId({ s: "kw", i: "canon-250-b", d: 250 }), title: "The Monster (Explicit)", artist: "Eminem, Rihanna", album: "The Marshall Mathers LP2", duration: 250, format: "flac", _source: "kw", _tier: 2, _kbps: 1027, _cdKbps: 1027, _hiresRank: 0 },
+    ],
+    { q: "the monster eminem", preferFastCd: true },
+  );
+  assert.equal(decodeId(consensusRanked[0].id).i, "canon-250-a");
+  // (Explicit) variant shares baseTitle & duration, so it attaches as a fallback on plain title.
+  assert.deepEqual(
+    (decodeId(consensusRanked[0].id).fb || []).map((f) => f.i),
+    ["canon-250-b"],
+  );
+
+  // 3. Clean vs Explicit must not cross-pair as fallback, and higher rel (96) must beat lower rel (80) even with fewer entries.
+  const relOverEntries = rankAndFilterTracks(
+    [
+      { id: encodeId({ s: "gd", i: "exact-1", d: 210 }), title: "Starlight", artist: "Demo Artist, Guest", duration: 210, format: "flac", _source: "gd", _tier: 2, _kbps: 950, _cdKbps: 950, _hiresRank: 0 },
+      { id: encodeId({ s: "gd", i: "var-a", d: 210 }), title: "Starlight Express", artist: "Demo Artist", album: "Album A", duration: 210, format: "flac", _source: "gd", _tier: 2, _kbps: 950, _cdKbps: 950, _hiresRank: 0 },
+      { id: encodeId({ s: "gd", i: "var-b", d: 210 }), title: "Starlight Express", artist: "Demo Artist", album: "Album B", duration: 210, format: "flac", _source: "gd", _tier: 2, _kbps: 940, _cdKbps: 940, _hiresRank: 0 },
+    ],
+    { q: "starlight demo artist", title: "Starlight", artist: "Demo Artist", preferFastCd: true },
+  );
+  assert.equal(decodeId(relOverEntries[0].id).i, "exact-1");
+
+  const cleanVsExplicit = rankAndFilterTracks(
+    [
+      { id: encodeId({ s: "gd", i: "exp-1", d: 250 }), title: "The Monster (Explicit)", artist: "Eminem", duration: 250, format: "flac", _source: "gd", _tier: 2, _kbps: 950, _cdKbps: 950, _hiresRank: 0 },
+      { id: encodeId({ s: "kw", i: "cln-1", d: 250 }), title: "The Monster (Clean)", artist: "Eminem", duration: 250, format: "flac", _source: "kw", _tier: 2, _kbps: 950, _cdKbps: 950, _hiresRank: 0 },
+    ],
+    { q: "the monster eminem", title: "The Monster", artist: "Eminem", preferFastCd: true },
+  );
+  assert.equal(decodeId(cleanVsExplicit[0].id).fb, undefined);
+
+  // 4. (2013 Remaster) studio track matches exact title and beats single-source 422s concert cut.
+  const remasterRanked = rankAndFilterTracks(
+    [
+      { id: encodeId({ s: "gd", i: "live-422", d: 422 }), title: "Hotel California", artist: "Eagles", album: "The Summit, Houston, 1976", duration: 422, format: "flac", _source: "gd", _tier: 2, _kbps: 950, _cdKbps: 950, _hiresRank: 0 },
+      { id: encodeId({ s: "gd", i: "studio-391", d: 391 }), title: "Hotel California (2013 Remaster)", artist: "Eagles", album: "Hotel California (2013 Remaster)", duration: 391, format: "flac", _source: "gd", _tier: 2, _kbps: 980, _cdKbps: 980, _hiresRank: 0 },
+      { id: encodeId({ s: "kw", i: "kw-391", d: 391 }), title: "Hotel California", artist: "Eagles", album: "Hotel California", duration: 391, format: "flac", _source: "kw", _tier: 2, _kbps: 980, _cdKbps: 980, _hiresRank: 0 },
+    ],
+    { q: "hotel california eagles", title: "Hotel California", artist: "Eagles", preferFastCd: true },
+  );
+  assert.equal(decodeId(remasterRanked[0].id).i, "studio-391");
+
+  // 5. Cross-field seam must NOT trigger club mix penalty on title="In Da Club" + album="Mix 2003", while DJ版 & Ru's Piano are penalized.
+  const seamScore = relevanceScore(
+    { title: "In Da Club", artist: "50 Cent", album: "Mix 2003" },
+    "In Da Club",
+    "50 Cent",
+    "in da club 50 cent",
+  );
+  assert.equal(seamScore, 100);
+  assert.ok(
+    relevanceScore({ title: "APT. (DJ版)", artist: "ROSÉ, Bruno Mars", album: "" }, "APT.", "ROSÉ, Bruno Mars", "apt") <
+      relevanceScore({ title: "APT.", artist: "ROSÉ, Bruno Mars", album: "rosie" }, "APT.", "ROSÉ, Bruno Mars", "apt"),
+  );
+  assert.ok(
+    relevanceScore({ title: "KICK BACK (Kenshi Yonezu)", artist: "Ru's Piano", album: "Anime Piano" }, "", "", "KICK BACK Kenshi Yonezu") < 70,
+  );
+  // Explicitly requested artist containing "Piano" must NOT be penalized.
+  assert.equal(
+    relevanceScore({ title: "A Thousand Years", artist: "The Piano Guys", album: "The Piano Guys" }, "A Thousand Years", "The Piano Guys", "A Thousand Years"),
+    100,
+  );
+
+  // 6. Songs with "Clean" in the real title ("So Fresh, So Clean (Explicit)") must still attach cross-source fallbacks.
+  const titleWithClean = rankAndFilterTracks(
+    [
+      { id: encodeId({ s: "gd", i: "outkast-gd", d: 240 }), title: "So Fresh, So Clean (Explicit)", artist: "OutKast", duration: 240, format: "flac", _source: "gd", _tier: 2, _kbps: 950, _cdKbps: 950, _hiresRank: 0 },
+      { id: encodeId({ s: "kw", i: "outkast-kw", d: 240 }), title: "So Fresh, So Clean (Explicit)", artist: "OutKast", duration: 240, format: "flac", _source: "kw", _tier: 2, _kbps: 950, _cdKbps: 950, _hiresRank: 0 },
+    ],
+    { q: "so fresh so clean outkast", title: "So Fresh, So Clean", artist: "OutKast", preferFastCd: true },
+  );
+  assert.deepEqual(
+    (decodeId(titleWithClean[0].id).fb || []).map((f) => f.i),
+    ["outkast-kw"],
+  );
+
+  // 7. Penalized exact-title X-Mix track must NOT steal fallback slot from clean studio remaster, and unrequested (Clean)/(Radio Edit) stay below plain cut.
+  const fbCleanFirst = rankAndFilterTracks(
+    [
+      { id: encodeId({ s: "gd", i: "hc-gd", d: 391 }), title: "Hotel California", artist: "Eagles", album: "Hotel California", duration: 391, format: "flac", _source: "gd", _tier: 2, _kbps: 950, _cdKbps: 950, _hiresRank: 0 },
+      { id: encodeId({ s: "kw", i: "hc-kw-xmix", d: 391 }), title: "Hotel California", artist: "Eagles", album: "X-Mix Classics", duration: 391, format: "flac", _source: "kw", _tier: 2, _kbps: 940, _cdKbps: 940, _hiresRank: 0 },
+      { id: encodeId({ s: "kw", i: "hc-kw-remaster", d: 391 }), title: "Hotel California (2013 Remaster)", artist: "Eagles", album: "Hotel California", duration: 391, format: "flac", _source: "kw", _tier: 2, _kbps: 980, _cdKbps: 980, _hiresRank: 0 },
+    ],
+    { q: "hotel california eagles", title: "Hotel California", artist: "Eagles", preferFastCd: true },
+  );
+  assert.deepEqual(
+    (decodeId(fbCleanFirst[0].id).fb || []).map((f) => f.i),
+    ["hc-kw-remaster"],
+  );
+
+  const cleanBelowPlain = rankAndFilterTracks(
+    [
+      { id: encodeId({ s: "kw", i: "tm-clean", d: 250 }), title: "The Monster (Clean)", artist: "Eminem, Rihanna", album: "The Monster", duration: 250, format: "flac", _source: "kw", _tier: 2, _kbps: 950, _cdKbps: 950, _hiresRank: 0 },
+      { id: encodeId({ s: "kw", i: "tm-plain", d: 250 }), title: "The Monster", artist: "Eminem, Rihanna", album: "The Monster", duration: 250, format: "flac", _source: "kw", _tier: 2, _kbps: 1023, _cdKbps: 1023, _hiresRank: 0 },
+    ],
+    { q: "the monster eminem", title: "The Monster", artist: "Eminem, Rihanna", preferFastCd: true },
+  );
+  assert.equal(decodeId(cleanBelowPlain[0].id).i, "tm-plain");
+});
+
