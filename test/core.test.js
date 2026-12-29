@@ -161,7 +161,7 @@ test("manifest ETag 304, unknown stream 404, and FLAC-first source ranking", asy
   const etag = manRes.headers.get("etag");
   assert.equal(etag, `"v${MANIFEST.version}"`);
   const manJson = await manRes.json();
-  assert.equal(manJson.name, "Lossless FLAC");
+  assert.equal(manJson.name, "UNK77 Hi-Fi");
   const notMod = await worker.fetch(
     new Request("https://example.workers.dev/manifest.json", {
       headers: { "if-none-match": `W/${etag}` },
