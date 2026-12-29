@@ -515,8 +515,8 @@ export async function handleSearch(url, env, ctx, edgeCacheEnabled) {
   const titleKey = encodeURIComponent(title.toLowerCase());
   const artistKey = encodeURIComponent(artist.toLowerCase());
   const modeTag = `${preferFastCd ? "cd" : "hr"}-${strictOnly ? "st" : "hq"}`;
-  const searchCacheKey = `search:v19:${modeTag}:${key}:${titleKey}:${artistKey}`;
-  const emptyCacheKey = `search-empty:v19:${modeTag}:${key}:${titleKey}:${artistKey}`;
+  const searchCacheKey = `search:v20:${modeTag}:${key}:${titleKey}:${artistKey}`;
+  const emptyCacheKey = `search-empty:v20:${modeTag}:${key}:${titleKey}:${artistKey}`;
 
   if (getL1(emptyCacheKey) === true) {
     return json({ tracks: [] });
@@ -591,7 +591,9 @@ export async function handleSearch(url, env, ctx, edgeCacheEnabled) {
       let topInitialRel = initialRanked.length
         ? relevanceScore(initialRanked[0], title, artist, effectiveQuery)
         : 0;
-      if (fastCutoffUsed && (initialRanked.length === 0 || topInitialRel < 70)) {
+      const topInitialDur = Number(initialRanked[0]?.duration) || 0;
+      const topIsShort = topInitialDur > 0 && topInitialDur < 120;
+      if (fastCutoffUsed && (initialRanked.length === 0 || topInitialRel < 70 || topIsShort)) {
         const [kwRace2, kgRace2] = await Promise.all([
           kwSettled ? kw : raceWithTimeout(kwPromise, 3200, TIMED_OUT),
           kgSettled ? kg : raceWithTimeout(kgPromise, 2600, TIMED_OUT),
@@ -612,8 +614,7 @@ export async function handleSearch(url, env, ctx, edgeCacheEnabled) {
       }
 
       const directSummary = summarizeDirectRows(gd, kw, kg, { effectiveQuery, title, artist });
-      const isShortDirectOnly =
-        !title && !artist && directSummary.topDirectRel >= 70 && !directSummary.topDirectHasFullLength;
+      const isShortDirectOnly = directSummary.topDirectRel >= 70 && !directSummary.topDirectHasFullLength;
       const wantsCrossScriptBridge =
         !bilingual &&
         !CJK_CHAR_RE.test(effectiveQuery) &&

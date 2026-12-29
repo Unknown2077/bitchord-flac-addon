@@ -2274,5 +2274,32 @@ test("DJ compilation albums and single-entry duration outliers never outrank can
     { q: "the monster eminem", title: "The Monster", artist: "Eminem, Rihanna", preferFastCd: true },
   );
   assert.equal(decodeId(cleanBelowPlain[0].id).i, "tm-plain");
+
+  // 8. THE FIRST TAKE, *pella (Mochapella), and Lo-Fi cover artists are penalized and excluded from clean fallbacks.
+  const firstTakeRanked = rankAndFilterTracks(
+    [
+      { id: encodeId({ s: "gd", i: "ft-1", d: 170 }), title: "Bling-Bang-Bang-Born (From THE FIRST TAKE)", artist: "Creepy Nuts", duration: 170, format: "flac", _source: "gd", _tier: 2, _kbps: 950, _cdKbps: 950, _hiresRank: 0 },
+      { id: encodeId({ s: "gd", i: "studio-1", d: 168 }), title: "Bling-Bang-Bang-Born", artist: "Creepy Nuts", duration: 168, format: "flac", _source: "gd", _tier: 2, _kbps: 1020, _cdKbps: 1020, _hiresRank: 0 },
+    ],
+    { q: "bling bang bang born creepy nuts", title: "Bling-Bang-Bang-Born", artist: "Creepy Nuts", preferFastCd: true },
+  );
+  assert.equal(decodeId(firstTakeRanked[0].id).i, "studio-1");
+  assert.equal(decodeId(firstTakeRanked[0].id).fb, undefined);
+
+  const pellaRanked = rankAndFilterTracks(
+    [
+      { id: encodeId({ s: "gd", i: "esp-gd", d: 175 }), title: "Espresso", artist: "Sabrina Carpenter", duration: 175, format: "flac", _source: "gd", _tier: 2, _kbps: 950, _cdKbps: 950, _hiresRank: 0 },
+      { id: encodeId({ s: "kg", i: "esp-pella", d: 175 }), title: "Espresso (Mochapella Version|Explicit)", artist: "Sabrina Carpenter", duration: 175, format: "flac", _source: "kg", _tier: 2, _kbps: 920, _cdKbps: 920, _hiresRank: 0 },
+      { id: encodeId({ s: "kw", i: "esp-kw", d: 175 }), title: "Espresso (Explicit)", artist: "Sabrina Carpenter", duration: 175, format: "flac", _source: "kw", _tier: 2, _kbps: 1000, _cdKbps: 1000, _hiresRank: 0 },
+    ],
+    { q: "espresso sabrina carpenter", title: "Espresso", artist: "Sabrina Carpenter", preferFastCd: true },
+  );
+  assert.deepEqual(
+    (decodeId(pellaRanked[0].id).fb || []).map((f) => f.i),
+    ["esp-kw"],
+  );
+  assert.ok(
+    relevanceScore({ title: "Gurenge", artist: "Lofi Fruits Music, Lisa", album: "Anime Lofi" }, "Gurenge", "LiSA", "gurenge lisa") < 70,
+  );
 });
 

@@ -44,7 +44,7 @@ export function cleanKuwoArtist(raw) {
 }
 
 const KUWO_VARIANT_PRESERVE_RE =
-  /(?:\b(?:off\s*-?\s*vocal|vocal\s*off|less\s*vocal|without\s*vocal|instrumental|karaoke|backing\s*track|minus\s*one|originally\s+performed\s+by|in\s+the\s+style\s+of|made\s+famous\s+by|tribute\s+to|acoustic|unplugged|remix|rmix|funkymix|ultimix|megamix|x[-–—\s]?mix|(?:select|mega|dj|club|extended)[-–—\s]+mix|piano\s+(?:cover|version|ver\.?)|drumless|a\s*capella|acapella|sped\s+up|slowed|live|in\s+concert|bootleg|tv\s*-?\s*size|anime\s*-?\s*size|game\s*-?\s*size|short\s+ver(?:sion)?)\b|(?:^|[^\p{L}\p{N}])inst\.?(?=$|[^\p{L}\p{N}])|伴奏|纯音乐|无人声|消音|翻自|カラオケ|インスト(?:ゥ?ル?メンタル|(?=$|[^\p{Script=Katakana}ー]))|オフ[・\s]?[ボヴ]ーカル|ボーカルオフ|歌なし|ボーカルなし|アコースティック|リミックス|テレビサイズ|アニメサイズ|ゲームサイズ|ショート\s*(?:サイズ|バージョン|ver\.?)|TV版|动画版|DJ版|串烧|电音版)/giu;
+  /(?:\b(?:off\s*-?\s*vocal|vocal\s*off|less\s*vocal|without\s*vocal|instrumental|karaoke|backing\s*track|minus\s*one|originally\s+performed\s+by|in\s+the\s+style\s+of|made\s+famous\s+by|tribute\s+to|acoustic|unplugged|remix|rmix|funkymix|ultimix|megamix|x[-–—\s]?mix|(?:select|mega|dj|club|extended)[-–—\s]+mix|the\s+first\s+take|(?:a\s*capp?ella|[a-z]{2,}pella)|lo[-–—\s]?fi|piano\s+(?:cover|version|ver\.?)|drumless|sped\s+up|slowed|live|in\s+concert|bootleg|tv\s*-?\s*size|anime\s*-?\s*size|game\s*-?\s*size|short\s+ver(?:sion)?)\b|(?:^|[^\p{L}\p{N}])inst\.?(?=$|[^\p{L}\p{N}])|伴奏|纯音乐|无人声|消音|翻自|カラオケ|インスト(?:ゥ?ル?メンタル|(?=$|[^\p{Script=Katakana}ー]))|オフ[・\s]?[ボヴ]ーカル|ボーカルオフ|歌なし|ボーカルなし|アコースティック|リミックス|テレビサイズ|アニメサイズ|ゲームサイズ|ショート\s*(?:サイズ|バージョン|ver\.?)|TV版|动画版|DJ版|串烧|电音版)/giu;
 
 function hasVariantTagInText(text, tag) {
   if (!text || !tag) return false;
