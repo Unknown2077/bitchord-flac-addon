@@ -1433,6 +1433,20 @@ test("soundtrack packaging, multi-artist matching, scientific bitrates, 403 CDN 
     stripPackagingAsides("Nocturne Echo (ノクターンエコー)"),
     "Nocturne Echo (ノクターンエコー)",
   );
+  assert.equal(stripPackagingAsides("Song (Explicit)"), "Song");
+  assert.equal(stripPackagingAsides("Song - Explicit"), "Song");
+  assert.equal(stripPackagingAsides("Song Explicit"), "Song");
+  assert.equal(stripPackagingAsides("Song (Explicit) (Live)"), "Song (Live)");
+  assert.equal(stripPackagingAsides("Explicit"), "Explicit");
+  assert.equal(
+    relevanceScore(
+      { title: "Song", artist: "Artist" },
+      "Song - Explicit",
+      "Artist",
+      "song explicit",
+    ),
+    100,
+  );
 
   // 2. Scientific notation & numeric bitrate parsing.
   assert.equal(parseBitrateKbps("1.525274e+06"), 1525);
