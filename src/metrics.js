@@ -23,6 +23,7 @@ import { getKugouBackupBase } from "./utils.js";
 
 const sourceStats = new Map();
 const mirrorStats = new Map();
+let searchFailureSeq = 0;
 let metricsHydrated = false;
 let lastSourcePersistMs = 0;
 let lastMirrorPersistMs = 0;
@@ -288,6 +289,9 @@ export function recordSourceLatency(source, ms, ok = true, status = 0, ctx = nul
     stat.failures = Math.min(5, stat.failures + 1);
     if (kind === "stream") {
       stat.streamFailures = Math.min(5, stat.streamFailures + 1);
+    } else if (kind === "search") {
+      searchFailureSeq += 1;
+      if (ctx && typeof ctx === "object") ctx._searchFailed = true;
     }
     stat.ewmaMs = Math.min(15000, Math.round(stat.ewmaMs * 0.7 + Math.max(clampedMs, 4000) * 0.3));
     if (stat.failures >= CIRCUIT_FAIL_THRESHOLD || stat.streamFailures >= 2) {
@@ -298,6 +302,10 @@ export function recordSourceLatency(source, ms, ok = true, status = 0, ctx = nul
   }
   stat.lastUpdated = now;
   if (ctx) persistSourceMetrics(ctx, { force: newlyOpenedCircuit });
+}
+
+export function getSearchFailureSeq() {
+  return searchFailureSeq;
 }
 
 export function getSourceScore(source) {

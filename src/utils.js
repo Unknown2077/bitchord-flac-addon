@@ -258,6 +258,14 @@ export function stripLeakedPackagingWords(query, title, artist = "") {
   return cleaned || baseQuery;
 }
 
+export function foldLatinDiacritics(raw) {
+  return String(raw || "")
+    .replace(/[\u00C0-\u024F\u1E00-\u1EFF]/g, (ch) =>
+      ch.normalize("NFD").replace(/[\u0300-\u036f]/g, ""),
+    )
+    .replace(/(?<=[A-Za-z])[\u0300-\u036f]+/g, "");
+}
+
 export function cleanSearchQuery(raw) {
   const cleaned = stripPackagingAsides(raw)
     .replace(/\s+[-–—|]\s+/g, " ")
