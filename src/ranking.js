@@ -185,6 +185,9 @@ export function relevanceScore(track, targetTitle, targetArtist, rawQuery, altAr
   if (/\bpiano\b/i.test(String(track.artist || "")) && !/\bpiano\b/i.test(qArtistLower)) {
     score -= 22;
   }
+  if (/\blo[-–—\s]?fi\b/i.test(String(track.artist || "")) && !/\blo[-–—\s]?fi\b/i.test(qArtistLower)) {
+    score -= 22;
+  }
   if (hasAsideTag(track.title, trackTitle, CLEAN_ASIDE_RE) && !CLEAN_ASIDE_RE.test(qLower)) {
     score -= 4;
   }
@@ -215,7 +218,8 @@ export function rankAndFilterTracks(
     const tLower = `${track.title || ""} | ${track.album || ""}`.toLowerCase();
     const hasPenalty =
       PENALTY_TAG_REGEXES.some((re) => re.test(tLower) && !re.test(qLower)) ||
-      (/\bpiano\b/i.test(String(track.artist || "")) && !/\bpiano\b/i.test(qArtistLower));
+      (/\bpiano\b/i.test(String(track.artist || "")) && !/\bpiano\b/i.test(qArtistLower)) ||
+      (/\blo[-–—\s]?fi\b/i.test(String(track.artist || "")) && !/\blo[-–—\s]?fi\b/i.test(qArtistLower));
     const isCleanAside = hasAsideTag(track.title, baseTitle, CLEAN_ASIDE_RE);
     const isExplicitAside = hasAsideTag(track.title, baseTitle, EXPLICIT_ASIDE_RE);
     return { track, normTitle, baseTitle, primArtist, hasPenalty, isCleanAside, isExplicitAside };
