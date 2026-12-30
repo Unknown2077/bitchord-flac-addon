@@ -492,7 +492,7 @@ export async function handleSearch(url, env, ctx, edgeCacheEnabled) {
   const q = (url.searchParams.get("q") || "").trim().slice(0, MAX_QUERY_LENGTH);
   const title = (url.searchParams.get("title") || "").trim().slice(0, MAX_QUERY_LENGTH);
   const artist = (url.searchParams.get("artist") || "").trim().slice(0, MAX_QUERY_LENGTH);
-  const rawQuery = (q || `${artist} ${title}`.trim()).slice(0, MAX_QUERY_LENGTH);
+  const rawQuery = (q || `${title} ${artist}`.trim()).slice(0, MAX_QUERY_LENGTH);
   const effectiveQuery = stripLeakedPackagingWords(cleanSearchQuery(rawQuery), title, artist).slice(
     0,
     MAX_QUERY_LENGTH,

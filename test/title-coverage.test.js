@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { resetSourceMetrics } from "../src/metrics.js";
+import worker, { cleanKuwoTitle } from "../src/index.js";
+import { resetMirrorMetrics, resetSourceMetrics } from "../src/metrics.js";
 import { rankAndFilterTracks, relevanceScore } from "../src/ranking.js";
 import {
   cleanSearchQuery,
@@ -316,4 +317,143 @@ test("YouTube Music ranking corpus picks canonical studio tracks, honors explici
     relevanceScore({ title: "Gravity (Album Version)", artist: "John Mayer" }, "", "", "gravity john mayer") >
       relevanceScore({ title: "Gravity (Radio Edit)", artist: "John Mayer" }, "", "", "gravity john mayer"),
   );
+});
+
+test("Kuwo promo suffix stripping, title-first query order, and unverified FLAC mirror retry", async () => {
+  // 1. Kuwo dash-attached Chinese promo suffixes (e.g. Counting Stars-2015年苹果秋季发布会表演歌曲原曲)
+  assert.equal(cleanKuwoTitle("Counting Stars-2015年苹果秋季发布会表演歌曲原曲"), "Counting Stars");
+  assert.equal(cleanKuwoTitle("Counting Stars-2015年苹果秋季发布会表演歌曲原曲 (Live)"), "Counting Stars (Live)");
+  assert.equal(cleanKuwoTitle("2015年苹果秋季发布会表演歌曲原曲"), "2015年苹果秋季发布会表演歌曲原曲");
+
+  // Helper to build a valid 44.1kHz 16-bit 2ch FLAC STREAMINFO header (~200s)
+  const makeFlacHeader = (sampleRate = 44100, bitDepth = 16, channels = 2, durationSec = 200) => {
+    const b = new Uint8Array(64);
+    b[0] = 0x66;
+    b[1] = 0x4c;
+    b[2] = 0x61;
+    b[3] = 0x43;
+    b[4] = 0x00;
+    const totalSamples = Math.round(sampleRate * durationSec);
+    b[18] = (sampleRate >> 12) & 0xff;
+    b[19] = (sampleRate >> 4) & 0xff;
+    b[20] = ((sampleRate & 0x0f) << 4) | (((channels - 1) & 0x07) << 1) | (((bitDepth - 1) >> 4) & 0x01);
+    b[21] = (((bitDepth - 1) & 0x0f) << 4) | Math.floor(totalSamples / 4294967296);
+    const low = totalSamples >>> 0;
+    b[22] = (low >>> 24) & 0xff;
+    b[23] = (low >>> 16) & 0xff;
+    b[24] = (low >>> 8) & 0xff;
+    b[25] = low & 0xff;
+    return b;
+  };
+
+  const origFetch = globalThis.fetch;
+  try {
+    resetSourceMetrics();
+    resetMirrorMetrics();
+
+    // 2. title=Explicit&artist=JMSN (no q=) must build "Explicit JMSN" so leading "Explicit" is preserved.
+    let sawSearchQuery = "";
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("music.163.com/api/cloudsearch/pc")) {
+        sawSearchQuery = new URL(u).searchParams.get("s") || "";
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            result: {
+              songCount: 1,
+              songs: [{ id: 55101, name: "Explicit", ar: [{ name: "JMSN" }], al: { name: "Explicit" }, dt: 200000 }],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    const pubRes = await worker.fetch(
+      new Request("https://example.workers.dev/search?title=Explicit&artist=JMSN"),
+    );
+    assert.equal(pubRes.status, 200);
+    assert.equal(sawSearchQuery, "Explicit JMSN");
+
+    // 3. When mirror #1 returns a .flac URL whose Range probe fails (rank 3 unverified), retry alternate mirror and upgrade to verified rank 1.
+    resetSourceMetrics();
+    resetMirrorMetrics();
+    let probeHitsA = 0;
+    let probeHitsB = 0;
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("yy.kxwa.top")) {
+        return new Response(
+          JSON.stringify({ code: 200, url: "https://cdn-a.music.126.net/unprobed-retry-test.flac", br: 950 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("api.bileizhen.top")) {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://cdn-b.music.126.net/verified-retry-test.flac" },
+        });
+      }
+      if (u.includes("cdn-a.music.126.net/unprobed-retry-test.flac")) {
+        probeHitsA += 1;
+        return new Response(null, { status: 502 });
+      }
+      if (u.includes("cdn-b.music.126.net/verified-retry-test.flac")) {
+        probeHitsB += 1;
+        const header = makeFlacHeader(44100, 16, 2, 200);
+        return new Response(header, {
+          status: 206,
+          headers: {
+            "content-type": "audio/flac",
+            "content-range": "bytes 0-63/24000000",
+          },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    const trackId = encodeId({ s: "gd", i: "9912345", d: 200 });
+    const streamRes = await worker.fetch(
+      new Request(`https://example.workers.dev/stream/${encodeURIComponent(trackId)}?quality=lossless`),
+    );
+    assert.equal(streamRes.status, 200);
+    assert.equal(probeHitsA, 1);
+    assert.equal(probeHitsB, 1);
+    const streamBody = await streamRes.json();
+    assert.equal(streamBody.bitDepth, 16);
+    assert.equal(streamBody.sampleRate, 44100);
+    assert.equal(streamBody.url, "https://cdn-b.music.126.net/verified-retry-test.flac");
+
+    // 4. If alternate mirror also fails, keep the original rank 3 unverified FLAC (never regress 200 -> 404).
+    resetSourceMetrics();
+    resetMirrorMetrics();
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("yy.kxwa.top")) {
+        return new Response(
+          JSON.stringify({ code: 200, url: "https://cdn-a.music.126.net/keep-fallback-test.flac", br: 950 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("cdn-a.music.126.net/keep-fallback-test.flac")) {
+        return new Response(null, { status: 502 });
+      }
+      return new Response(null, { status: 502 });
+    };
+
+    const trackId2 = encodeId({ s: "gd", i: "9912346", d: 200 });
+    const pubStreamRes = await worker.fetch(
+      new Request(`https://example.workers.dev/stream/${encodeURIComponent(trackId2)}?quality=lossless`),
+    );
+    assert.equal(pubStreamRes.status, 200);
+    const body2 = await pubStreamRes.json();
+    assert.equal(body2.url, "https://cdn-a.music.126.net/keep-fallback-test.flac");
+    assert.equal(body2.codec, "flac");
+  } finally {
+    globalThis.fetch = origFetch;
+    resetSourceMetrics();
+    resetMirrorMetrics();
+  }
 });

@@ -146,13 +146,15 @@ export async function resolveSingleStream(
   const doc = await fetchDoc();
   if (signal?.aborted) return null;
   const first = await evaluateDoc(doc, probeTimeoutMs);
-  if (first.result || signal?.aborted) return first.result;
+  const unverifiedProbeFallback = Boolean(first.result && first.result.rank === 3);
+  if ((first.result && !unverifiedProbeFallback) || signal?.aborted) return first.result;
 
-  // Recover from expired cached CDN URLs (refresh same mirror) or fresh 30s VIP preview / disguised MP3 (exclude mirror).
+  // Recover from expired cached CDN URLs (refresh same mirror), unverified probe timeouts (try alternate mirror),
+  // or fresh 30s VIP preview / disguised MP3 (exclude mirror).
   const mirrorCount = (MIRROR_CATALOG[src]?.length || 0) + (src === "kg" && getKugouBackupBase(env) ? 1 : 0);
   const expiredCachedUrl = first.probeStatus === "not_found" && doc?._fromCache === true;
   const canRetryMirror =
-    first.retryableBadProbe &&
+    (first.retryableBadProbe || unverifiedProbeFallback) &&
     remainingSubrequests(ctx) >= 3 &&
     (expiredCachedUrl || (Boolean(doc?._mirror) && mirrorCount > 1));
   if (canRetryMirror) {
@@ -162,13 +164,13 @@ export async function resolveSingleStream(
     const retryDoc = await fetchDoc(retryOpts);
     if (!signal?.aborted && retryDoc?.url && retryDoc.url !== doc.url) {
       const second = await evaluateDoc(retryDoc, Math.min(probeTimeoutMs, 2200));
-      if (second.result) {
+      if (second.result && (!first.result || second.result.rank < first.result.rank)) {
         setCachedDirectDoc(src, parsed.i, retryDoc, ctx, { preferFastCd, edgeCacheEnabled });
         return second.result;
       }
     }
   }
-  return null;
+  return first.result || null;
 }
 
 function trackBackground(ctx, promise) {

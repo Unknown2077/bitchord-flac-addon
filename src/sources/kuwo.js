@@ -68,6 +68,10 @@ export function cleanKuwoTitle(raw) {
   let stripped = stripAndPreserve(full, /\s*[-–—]\s*《[^》]*》.*$/u);
   stripped = stripAndPreserve(
     stripped,
+    /(?<=.+)\s*[-–—]\s*[^-–—]*(?:TV动画|片尾曲|片头曲|插曲|主题曲|推广曲|宣传曲|广告曲|片中曲|表演歌曲|发布会|原声带|剧场版|电视剧|网络剧)[^-–—]*$/u,
+  );
+  stripped = stripAndPreserve(
+    stripped,
     /\s*[（(][^）)]*(?:TV动画|片尾曲|片头曲|插曲|主题曲|电影|剧场版)[^）)]*[）)]\s*$/u,
   );
   let decoded = stripped.replace(/\s+/g, " ").trim() || full;
