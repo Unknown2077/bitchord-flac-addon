@@ -148,7 +148,7 @@ All defaults are documented in [.dev.vars.example](.dev.vars.example).
 | --- | --- |
 | `GD_BASE`, `NETEASE_SEARCH_URL`, `KUWO_SEARCH_URL`, `KUGOU_SEARCH_URL` | Override primary catalog search or stream upstream URLs. |
 | `DEEZER_BASE`, `ITUNES_BASE` | Override cross-script metadata bridge endpoints. |
-| `NETEASE_KXWA_BASE`, `NETEASE_BILEIZHEN_BASE`, `NETEASE_JFJT_BASE`, `NETEASE_QIJIEYA_BASE`, `KUWO_HAITANGW_BASE`, `KUWO_NXINXZ_BASE`, `KUGOU_KXWA_BASE`, `KUGOU_BACKUP_KXWA_BASE` | Override NetEase, Kuwo, and Kugou stream resolver pool hosts (plus optional Kugou backup mirror). |
+| `NETEASE_KXWA_BASE`, `NETEASE_BILEIZHEN_BASE`, `NETEASE_JFJT_BASE`, `NETEASE_QIJIEYA_BASE`, `KUWO_HAITANGW_BASE`, `KUWO_HAITANGW_CC_BASE`, `KUWO_ZDDYR_BASE`, `KUWO_NXINXZ_BASE`, `KUGOU_KXWA_BASE`, `KUGOU_BACKUP_KXWA_BASE` | Override NetEase, Kuwo, and Kugou stream resolver pool hosts (including `yy1.zddyr.top` and `music.haitangw.cc` backup mirrors). |
 
 </details>
 
