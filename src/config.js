@@ -27,8 +27,10 @@ export const DEFAULT_NETEASE_QIJIEYA_BASE = "https://api.qijieya.cn/meting";
 export const DEFAULT_GD_BASE = "https://music-api.gdstudio.xyz/api.php";
 export const DEFAULT_KUWO_SEARCH_URL = "https://search.kuwo.cn/r.s";
 export const DEFAULT_KUWO_HAITANGW_BASE = "https://musicapi.haitangw.net/music/kw.php";
+export const DEFAULT_KUWO_HAITANGW_CC_BASE = "https://music.haitangw.cc/music/kw.php";
 export const DEFAULT_KUWO_NXINXZ_BASE = "https://music.nxinxz.com/kw.php";
 export const DEFAULT_KUGOU_SEARCH_URL = "https://mobiles.kugou.com/api/v3/search/song";
+export const DEFAULT_ZDDYR_LX_BASE = "https://yy1.zddyr.top/lx/api";
 export const DEFAULT_DEEZER_BASE = "https://api.deezer.com";
 export const DEFAULT_ITUNES_BASE = "https://itunes.apple.com";
 export const DEFAULT_BITCHORD_AUTH_ISSUER = "https://bitchord-auth.kushagrasingh.in";
@@ -207,10 +209,13 @@ export const MIRROR_CATALOG = {
   kw: [
     { name: "kxwa", seedMs: 550, biasMs: 0 },
     { name: "haitangw", seedMs: 750, biasMs: 150 },
+    { name: "zddyr", seedMs: 900, biasMs: 260 },
+    { name: "haitangw-cc", seedMs: 1100, biasMs: 360 },
     { name: "nxinxz", seedMs: 1400, biasMs: 500 },
   ],
   kg: [
     { name: "kxwa", seedMs: 550, biasMs: 0 },
+    { name: "kxwa-backup", seedMs: 850, biasMs: 220 },
   ],
 };
 

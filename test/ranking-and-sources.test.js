@@ -1363,8 +1363,12 @@ test("Kugou search, hires->flac retry, .kgm rejection, 403 cooldown, selective p
     );
     assert.equal(err503Res.status, 404);
     const err503Calls = retryCalls.slice(before503);
-    assert.equal(err503Calls.length, 1);
-    assert.equal(err503Calls[0].includes("quality=hires"), true);
+    const kxwa503Calls = err503Calls.filter((u) => u.includes("yy.kxwa.top"));
+    const backup503Calls = err503Calls.filter((u) => u.includes("yy1.zddyr.top"));
+    assert.equal(kxwa503Calls.length, 1);
+    assert.equal(kxwa503Calls[0].includes("quality=hires"), true);
+    assert.equal(backup503Calls.length, 1);
+    assert.equal(backup503Calls[0].includes("quality=flac"), true);
 
     // 8. Circuit-open failover bypasses open circuits on gd -> kg cleanly.
     resetSourceMetrics();

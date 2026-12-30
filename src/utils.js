@@ -4,6 +4,7 @@ import {
   DEFAULT_GD_BASE,
   DEFAULT_KUGOU_SEARCH_URL,
   DEFAULT_KUWO_HAITANGW_BASE,
+  DEFAULT_KUWO_HAITANGW_CC_BASE,
   DEFAULT_KUWO_NXINXZ_BASE,
   DEFAULT_KUWO_SEARCH_URL,
   DEFAULT_NETEASE_BILEIZHEN_BASE,
@@ -11,6 +12,7 @@ import {
   DEFAULT_NETEASE_KXWA_BASE,
   DEFAULT_NETEASE_QIJIEYA_BASE,
   DEFAULT_NETEASE_SEARCH_URL,
+  DEFAULT_ZDDYR_LX_BASE,
   DUMMY_AUDIO_HOST_RE,
   MAX_TRACK_ID_LENGTH,
   PENALTY_TAG_REGEXES,
@@ -429,6 +431,14 @@ export function getKuwoHaitangwBase(env) {
   return getEnvUrl(env, "KUWO_HAITANGW_BASE", DEFAULT_KUWO_HAITANGW_BASE);
 }
 
+export function getKuwoHaitangwCcBase(env) {
+  return getEnvUrl(env, "KUWO_HAITANGW_CC_BASE", DEFAULT_KUWO_HAITANGW_CC_BASE);
+}
+
+export function getKuwoZddyrBase(env) {
+  return getEnvUrl(env, "KUWO_ZDDYR_BASE", DEFAULT_ZDDYR_LX_BASE);
+}
+
 export function getKuwoNxinxzBase(env) {
   return getEnvUrl(env, "KUWO_NXINXZ_BASE", DEFAULT_KUWO_NXINXZ_BASE);
 }
@@ -442,7 +452,7 @@ export function getKugouKxwaBase(env) {
 }
 
 export function getKugouBackupBase(env) {
-  return getEnvUrl(env, "KUGOU_BACKUP_KXWA_BASE", "");
+  return getEnvUrl(env, "KUGOU_BACKUP_KXWA_BASE", DEFAULT_ZDDYR_LX_BASE);
 }
 
 export function normalizeAudioHref(rawUrl) {

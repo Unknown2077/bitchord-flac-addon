@@ -303,8 +303,8 @@ test("E2E worker.fetch for OPTIONS, POST 405, /benchmark, and gd MP3 -> kw FLAC 
   assert.equal(benchJson.version, MANIFEST.version);
   assert.equal(benchJson.ranking.length, 3);
   assert.ok(Array.isArray(benchJson.mirrors?.gd) && benchJson.mirrors.gd.length === 5);
-  assert.ok(Array.isArray(benchJson.mirrors?.kw) && benchJson.mirrors.kw.length === 3);
-  assert.ok(Array.isArray(benchJson.mirrors?.kg) && benchJson.mirrors.kg.length === 1);
+  assert.ok(Array.isArray(benchJson.mirrors?.kw) && benchJson.mirrors.kw.length === 5);
+  assert.ok(Array.isArray(benchJson.mirrors?.kg) && benchJson.mirrors.kg.length === 2);
 
   const origFetch = globalThis.fetch;
   try {

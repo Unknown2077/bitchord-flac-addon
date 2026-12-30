@@ -20,9 +20,11 @@
 # GD_BASE=https://music-api.gdstudio.xyz/api.php
 # KUWO_SEARCH_URL=https://search.kuwo.cn/r.s
 # KUWO_HAITANGW_BASE=https://musicapi.haitangw.net/music/kw.php
+# KUWO_HAITANGW_CC_BASE=https://music.haitangw.cc/music/kw.php
+# KUWO_ZDDYR_BASE=https://yy1.zddyr.top/lx/api
 # KUWO_NXINXZ_BASE=https://music.nxinxz.com/kw.php
 # KUGOU_SEARCH_URL=https://mobiles.kugou.com/api/v3/search/song
 # KUGOU_KXWA_BASE=https://yy.kxwa.top/lx/api
-# KUGOU_BACKUP_KXWA_BASE=
+# KUGOU_BACKUP_KXWA_BASE=https://yy1.zddyr.top/lx/api
 # DEEZER_BASE=https://api.deezer.com
 # ITUNES_BASE=https://itunes.apple.com

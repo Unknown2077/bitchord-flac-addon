@@ -27,7 +27,6 @@ import { getKwDoc } from "./sources/kuwo.js";
 import { evictGdDolbyCache, getGdDoc, getGdDolbyDoc, setCachedGdDolbyDoc } from "./sources/netease.js";
 import {
   decodeId,
-  getKugouBackupBase,
   isExplicitLossyUrl,
   isSafeUpstreamUrl,
   isValidSourceRef,
@@ -151,7 +150,7 @@ export async function resolveSingleStream(
 
   // Recover from expired cached CDN URLs (refresh same mirror), unverified probe timeouts (try alternate mirror),
   // or fresh 30s VIP preview / disguised MP3 (exclude mirror).
-  const mirrorCount = (MIRROR_CATALOG[src]?.length || 0) + (src === "kg" && getKugouBackupBase(env) ? 1 : 0);
+  const mirrorCount = MIRROR_CATALOG[src]?.length || 0;
   const expiredCachedUrl = first.probeStatus === "not_found" && doc?._fromCache === true;
   const canRetryMirror =
     (first.retryableBadProbe || unverifiedProbeFallback) &&

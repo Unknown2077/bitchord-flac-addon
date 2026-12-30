@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import worker, { encodeId, recordMirrorResult, resetSourceMetrics } from "../src/index.js";
+import worker, { encodeId, recordMirrorResult, resetMirrorMetrics, resetSourceMetrics } from "../src/index.js";
 import { buildFlacHeader } from "./helpers.js";
 
 test("hedged cross-source /stream failover aborts losing branch, honors STREAM_HEDGE_DELAY_MS=0, and supports Kugou backup mirror", async () => {
@@ -123,6 +123,85 @@ test("hedged cross-source /stream failover aborts losing branch, honors STREAM_H
   } finally {
     globalThis.fetch = origFetch;
     resetSourceMetrics();
+  }
+});
+
+test("Default yy1.zddyr.top (kg/kw) and music.haitangw.cc (kw) backup mirrors recover when primary mirrors fail", async () => {
+  resetSourceMetrics();
+  resetMirrorMetrics();
+  const origFetch = globalThis.fetch;
+  const flac16 = buildFlacHeader({ sampleRate: 44100, channels: 2, bitDepth: 16, totalSamples: 44100 * 200 });
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("yy.kxwa.top")) return new Response("down", { status: 503 });
+      if (u.includes("musicapi.haitangw.net")) return new Response("down", { status: 503 });
+      if (u.includes("yy1.zddyr.top/lx/api/?source=kg&songmid=kg-zddyr-1&quality=flac")) {
+        return new Response(
+          JSON.stringify({ code: 200, url: "http://fsandroid.tx.kugou.com/zddyr-kg.flac", br: 980 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u === "https://fsandroid.tx.kugou.com/zddyr-kg.flac") {
+        return new Response(flac16, {
+          status: 206,
+          headers: { "content-type": "audio/flac", "content-range": "bytes 0-25/24000000" },
+        });
+      }
+      if (u.includes("yy1.zddyr.top/lx/api/?source=kw&songmid=kw-zddyr-1&quality=flac")) {
+        return new Response(
+          JSON.stringify({ code: 200, url: "https://yy1.zddyr.top/kwplay.php?id=kw-zddyr-1", br: 950 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u === "https://yy1.zddyr.top/kwplay.php?id=kw-zddyr-1") {
+        return new Response(null, { status: 302, headers: { location: "https://car-lv.kuwo.cn/zddyr-kw.flac" } });
+      }
+      if (u === "https://car-lv.kuwo.cn/zddyr-kw.flac") {
+        return new Response(flac16, {
+          status: 206,
+          headers: { "content-type": "audio/flac", "content-range": "bytes 0-25/24000000" },
+        });
+      }
+      if (u.includes("yy1.zddyr.top/lx/api/?source=kw&songmid=kw-htcc-1")) {
+        return new Response("down", { status: 503 });
+      }
+      if (u.includes("music.haitangw.cc/music/kw.php?id=kw-htcc-1")) {
+        return new Response(
+          JSON.stringify({ code: 200, data: { url: "https://car-lv.kuwo.cn/htcc-kw.flac", br: 950 } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u === "https://car-lv.kuwo.cn/htcc-kw.flac") {
+        return new Response(flac16, {
+          status: 206,
+          headers: { "content-type": "audio/flac", "content-range": "bytes 0-25/24000000" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    const kgRes = await worker.fetch(
+      new Request(`https://example.workers.dev/stream/${encodeId({ s: "kg", i: "kg-zddyr-1", d: 200 })}?quality=hires`),
+    );
+    assert.equal(kgRes.status, 200);
+    assert.equal((await kgRes.json()).url, "https://fsandroid.tx.kugou.com/zddyr-kg.flac");
+
+    const kwZddyrRes = await worker.fetch(
+      new Request(`https://example.workers.dev/stream/${encodeId({ s: "kw", i: "kw-zddyr-1", d: 200 })}?quality=hires`),
+    );
+    assert.equal(kwZddyrRes.status, 200);
+    assert.equal((await kwZddyrRes.json()).url, "https://car-lv.kuwo.cn/zddyr-kw.flac");
+
+    const kwHtccRes = await worker.fetch(
+      new Request(`https://example.workers.dev/stream/${encodeId({ s: "kw", i: "kw-htcc-1", d: 200 })}?quality=lossless`),
+    );
+    assert.equal(kwHtccRes.status, 200);
+    assert.equal((await kwHtccRes.json()).url, "https://car-lv.kuwo.cn/htcc-kw.flac");
+  } finally {
+    globalThis.fetch = origFetch;
+    resetSourceMetrics();
+    resetMirrorMetrics();
   }
 });
 

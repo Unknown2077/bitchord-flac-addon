@@ -5,10 +5,11 @@ import {
   KUGOU_ATTR1_HIRES_24_MASK,
   KUGOU_ATTR1_HIRES_96_MASK,
   LX_MUSIC_UA,
+  MIRROR_HEDGE_DELAY_MS,
   consumeSubrequest,
 } from "../config.js";
 import { getCachedDirectDoc } from "../cache.js";
-import { isCircuitOpen, recordSourceLatency } from "../metrics.js";
+import { isCircuitOpen, isMirrorCoolingDown, recordSourceLatency } from "../metrics.js";
 import { classifyJsonMirrorFailure, fetchJsonWithStatus, runMirrorPool } from "../net.js";
 import {
   decodeHtmlEntities,
@@ -131,12 +132,13 @@ async function resolveKugou(
     };
   };
 
-  const makeKxwaMirror = (name, base) => ({
+  const makeKxwaMirror = (name, base, { flacOnly = false, pinned = false } = {}) => ({
     name,
+    ...(pinned ? { pinned: true } : {}),
     timeoutMs: hasFallback ? 3400 : 4800,
     run: async (timeout, signal) => {
       const t0 = Date.now();
-      const requestedQuality = preferFastCd ? "flac" : "hires";
+      const requestedQuality = preferFastCd || flacOnly ? "flac" : "hires";
       const firstUrl = `${base}/?source=kg&songmid=${encId}&quality=${requestedQuality}`;
       const res = await fetchJsonWithStatus(
         firstUrl,
@@ -176,14 +178,20 @@ async function resolveKugou(
     },
   });
 
-  const mirrors = [makeKxwaMirror("kxwa", getKugouKxwaBase(env))];
+  const mirrors = [
+    makeKxwaMirror("kxwa", getKugouKxwaBase(env), {
+      pinned: !preferFastCd && !isMirrorCoolingDown("kg", "kxwa"),
+    }),
+  ];
   const backupBase = getKugouBackupBase(env);
   if (backupBase) {
-    mirrors.push(makeKxwaMirror("kxwa-backup", backupBase));
+    // yy1.zddyr.top returns 525/timeout on quality=hires; keep backup mirror on quality=flac for reliable lossless failover.
+    mirrors.push(makeKxwaMirror("kxwa-backup", backupBase, { flacOnly: true }));
   }
 
   return runMirrorPool("kg", mirrors, {
     totalBudgetMs,
+    hedgeDelayMs: preferFastCd ? MIRROR_HEDGE_DELAY_MS : 1800,
     maxMirrors: prewarm ? 1 : 0,
     allowLastResort: !prewarm,
     excludeMirrors,
