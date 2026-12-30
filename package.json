@@ -10,7 +10,8 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "test:live": "node scripts/live-title-coverage.mjs"
   },
   "devDependencies": {
     "wrangler": "4.168.0"
