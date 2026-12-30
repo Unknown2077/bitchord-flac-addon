@@ -1439,6 +1439,14 @@ test("soundtrack packaging, multi-artist matching, scientific bitrates, 403 CDN 
   assert.equal(stripPackagingAsides("Song (Explicit) (Live)"), "Song (Live)");
   assert.equal(stripPackagingAsides("Explicit"), "Explicit");
   assert.equal(
+    cleanSearchQuery("The Monster Explicit Eminem"),
+    "The Monster Eminem",
+  );
+  assert.equal(
+    cleanSearchQuery("God's Plan - Explicit Version Drake"),
+    "God's Plan Drake",
+  );
+  assert.equal(
     relevanceScore(
       { title: "Song", artist: "Artist" },
       "Song - Explicit",

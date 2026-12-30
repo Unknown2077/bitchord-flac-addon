@@ -218,7 +218,7 @@ export function stripPackagingAsides(raw) {
     .replace(/[(\[（【]([^()\[\]（）【】]+)[)\]）】]/g, (match, inner) =>
       isStrippablePackagingAside(inner.trim()) ? " " : match,
     )
-    .replace(/\s+(?:[-–—]\s*)?explicit(?:\s+version)?\s*$/i, "")
+    .replace(/\s+(?:[-–—]\s*)?explicit(?:\s+version)?(?=\s|$)/gi, "")
     .replace(/\s+/g, " ")
     .trim();
   return stripped || str.trim();
