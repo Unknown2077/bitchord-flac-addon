@@ -72,20 +72,41 @@ try {
   $WorkerUrl = $Match.Value
 
   $SecretToken = ""
+  $HasExistingSecret = $false
+  $SecretList = ""
   try {
-    $Reply = Read-Host "`nLock this Worker behind a private ADDON_SECRET token? [y/N]"
-    if ($Reply -match '^[yY](es)?$') {
+    $SecretList = (& npx wrangler secret list 2>$null | Out-String)
+  } catch {
+    $SecretList = ""
+  }
+  if ($SecretList -match '"ADDON_SECRET"') {
+    $HasExistingSecret = $true
+    Write-Step "Keeping existing ADDON_SECRET already configured on Cloudflare"
+  } else {
+    $Reply = "Y"
+    if ($env:ALLOW_PUBLIC -eq "1") {
+      $Reply = "n"
+    } else {
+      try {
+        $Reply = Read-Host "`nLock this Worker behind a private ADDON_SECRET token? (Recommended to block scrapers) [Y/n]"
+      } catch {
+        $Reply = "Y"
+      }
+    }
+    if ($Reply -match '^[nN](o)?$') {
+      Write-Host "Warning: leaving this Worker public can allow bots to exhaust Cloudflare's 100k/day free limit." -ForegroundColor Yellow
+    } else {
       $SecretToken = (& node -e 'console.log(require("node:crypto").randomBytes(18).toString("base64url"))').Trim()
       Write-Step "Uploading ADDON_SECRET to Cloudflare"
       $SecretToken | & npx wrangler secret put ADDON_SECRET | Out-Null
       if ($LASTEXITCODE -ne 0) { Fail "Failed to upload ADDON_SECRET." }
     }
-  } catch {
-    # Non-interactive shell: skip optional secret prompt
   }
 
   if ($SecretToken) {
     $ManifestUrl = "$WorkerUrl/$SecretToken/manifest.json"
+  } elseif ($HasExistingSecret) {
+    $ManifestUrl = "$WorkerUrl/<YOUR_EXISTING_ADDON_SECRET>/manifest.json"
   } else {
     $ManifestUrl = "$WorkerUrl/manifest.json"
   }

@@ -60,11 +60,23 @@ if [ -z "$WORKER_URL" ]; then
 fi
 
 SECRET_TOKEN=""
-if [ -r /dev/tty ]; then
-  printf '\nLock this Worker behind a private ADDON_SECRET token? [y/N]: ' >/dev/tty
-  read -r LOCK_REPLY </dev/tty || LOCK_REPLY=""
+HAS_EXISTING_SECRET=0
+if npx wrangler secret list 2>/dev/null | grep -q '"ADDON_SECRET"'; then
+  HAS_EXISTING_SECRET=1
+  info "Keeping existing ADDON_SECRET already configured on Cloudflare"
+else
+  LOCK_REPLY="Y"
+  if [ "${ALLOW_PUBLIC:-0}" = "1" ]; then
+    LOCK_REPLY="n"
+  elif [ -r /dev/tty ] && [ -w /dev/tty ]; then
+    printf '\nLock this Worker behind a private ADDON_SECRET token? (Recommended to block scrapers) [Y/n]: ' >/dev/tty
+    read -r LOCK_REPLY </dev/tty || LOCK_REPLY="Y"
+  fi
   case "$LOCK_REPLY" in
-    [yY]|[yY][eE][sS])
+    [nN]|[nN][oO])
+      printf '\nWarning: leaving this Worker public can allow bots to exhaust Cloudflare'\''s 100k/day free limit.\n' >&2
+      ;;
+    *)
       SECRET_TOKEN="$(node -e 'console.log(require("node:crypto").randomBytes(18).toString("base64url"))')"
       info "Uploading ADDON_SECRET to Cloudflare"
       printf '%s' "$SECRET_TOKEN" | npx wrangler secret put ADDON_SECRET >/dev/null
@@ -74,6 +86,8 @@ fi
 
 if [ -n "$SECRET_TOKEN" ]; then
   MANIFEST_URL="${WORKER_URL}/${SECRET_TOKEN}/manifest.json"
+elif [ "$HAS_EXISTING_SECRET" -eq 1 ]; then
+  MANIFEST_URL="${WORKER_URL}/<YOUR_EXISTING_ADDON_SECRET>/manifest.json"
 else
   MANIFEST_URL="${WORKER_URL}/manifest.json"
 fi

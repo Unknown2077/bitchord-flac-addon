@@ -66,7 +66,7 @@ Requires a free [Cloudflare account](https://dash.cloudflare.com/sign-up).
   irm https://raw.githubusercontent.com/Unknown2077/bitchord-flac-addon/main/scripts/install.ps1 | iex
   ```
 
-The script clones (or updates) the repo, installs dependencies, signs you in to Cloudflare, deploys the Worker, optionally generates a private `ADDON_SECRET`, and prints your ready-to-paste BitChord manifest URL.
+The script clones (or updates) the repo, installs dependencies, signs you in to Cloudflare, deploys the Worker, generates a private `ADDON_SECRET` by default (preserving any existing secret on updates), and prints your ready-to-paste BitChord manifest URL.
 
 <details>
 <summary><strong>Manual install steps</strong></summary>
@@ -77,6 +77,9 @@ cd bitchord-flac-addon
 npm install
 npx wrangler login
 npm run deploy
+# Recommended: lock all routes behind a private secret token
+node -e 'console.log(require("node:crypto").randomBytes(18).toString("base64url"))'
+npx wrangler secret put ADDON_SECRET
 ```
 
 </details>
@@ -86,9 +89,9 @@ npm run deploy
 1. Open **BitChord** -> **Settings** -> **Sources** -> **Add Addon**.
 2. Paste your manifest URL:
    ```text
-   https://flac-unknown2077.your-subdomain.workers.dev/manifest.json
+   https://flac-unknown2077.your-subdomain.workers.dev/YOUR_SECRET/manifest.json
    ```
-   *(If `ADDON_SECRET` is configured, use `https://flac-unknown2077.your-subdomain.workers.dev/YOUR_SECRET/manifest.json`.)*
+   *(If you skipped `ADDON_SECRET`, omit `/YOUR_SECRET`.)*
 3. Pick an **Audio Quality** mode in the addon settings (optional — defaults to **Auto**).
 
 ### Quality Modes
@@ -148,12 +151,33 @@ All defaults are documented in [.dev.vars.example](.dev.vars.example).
 | --- | --- |
 | `GD_BASE`, `NETEASE_SEARCH_URL`, `KUWO_SEARCH_URL`, `KUGOU_SEARCH_URL` | Override primary catalog search or stream upstream URLs. |
 | `DEEZER_BASE`, `ITUNES_BASE` | Override cross-script metadata bridge endpoints. |
-| `NETEASE_KXWA_BASE`, `NETEASE_BILEIZHEN_BASE`, `NETEASE_JFJT_BASE`, `NETEASE_QIJIEYA_BASE`, `KUWO_HAITANGW_BASE`, `KUWO_HAITANGW_CC_BASE`, `KUWO_ZDDYR_BASE`, `KUWO_NXINXZ_BASE`, `KUGOU_KXWA_BASE`, `KUGOU_BACKUP_KXWA_BASE` | Override NetEase, Kuwo, and Kugou stream resolver pool hosts (including `yy1.zddyr.top` and `music.haitangw.cc` backup mirrors). |
+| `NETEASE_KXWA_BASE`, `NETEASE_ZDDYR_BASE`, `NETEASE_BILEIZHEN_BASE`, `NETEASE_JFJT_BASE`, `NETEASE_QIJIEYA_BASE`, `KUWO_HAITANGW_BASE`, `KUWO_HAITANGW_CC_BASE`, `KUWO_ZDDYR_BASE`, `KUWO_NXINXZ_BASE`, `KUGOU_KXWA_BASE`, `KUGOU_BACKUP_KXWA_BASE` | Override NetEase, Kuwo, and Kugou stream resolver pool hosts (including `yy1.zddyr.top` and `music.haitangw.cc` backup mirrors). |
 
 </details>
 
+### Protecting Your Cloudflare Quota
+
+> [!WARNING]
+> **Never post your Worker URL publicly.** Automated scrapers monitor public repos and Certificate Transparency logs; even `401`/`403`/`404` responses returned by Worker JavaScript **still count** toward Cloudflare Workers' 100,000 requests/day Free-tier limit.
+
+- **Using `*.workers.dev` (no custom domain):** Keep `ADDON_SECRET` enabled (default in the installer) and keep your manifest URL private inside BitChord. Because `*.workers.dev` uses a shared wildcard certificate, bots cannot discover your subdomain unless you share it.
+- **Using a Custom Domain (recommended for edge caching + WAF):** Attaching a custom domain publishes the hostname to public Certificate Transparency logs, so lock it at Cloudflare's edge (**`0` Worker invocations** for blocked traffic):
+  1. **Disable `workers.dev`** so bots cannot bypass your zone WAF:
+     ```bash
+     npx wrangler deploy --no-workers-dev
+     ```
+     *(Or set `"workers_dev": false` in `wrangler.jsonc`.)*
+  2. **Add a Custom WAF Rule** (**Cloudflare Dashboard -> Security -> Security rules -> Create rule -> Custom rules -> Edit expression**, Action: **`Block`**), replacing `addon.example.com` and `YOUR_SECRET`:
+     ```text
+     http.host eq "addon.example.com" and http.request.method ne "OPTIONS" and not starts_with(http.request.uri.path, "/YOUR_SECRET/")
+     ```
+     *(If you use `BITCHORD_AUTH_HOSTS` without `ADDON_SECRET`, instead block unauthenticated search/stream requests with `http.host eq "addon.example.com" and http.request.method ne "OPTIONS" and ((ends_with(http.request.uri.path, "/search") or http.request.uri.path contains "/stream/") and not any(http.request.headers["x-bitchord-token"][*] ne ""))`.)*
+  3. **Add a Free Rate Limiting Rule** (**Security -> Security rules -> Create rule -> Rate limiting rules**):
+     - **URI Path** `starts with` `/YOUR_SECRET/` *(Cloudflare Free plan omits `http.host` here; scoping by your secret path keeps other sites on your zone unaffected)*
+     - **Rate:** `30` requests per `10 seconds` per `IP` -> **Action:** `Block` for `10 seconds`
+
 > [!NOTE]
-> Self-host your own Worker instead of sharing a public `*.workers.dev` URL to avoid Cloudflare's daily request quota and upstream per-IP rate limits. Binding a custom domain also enables Cloudflare's Cache API for edge caching.
+> Binding a custom domain also enables Cloudflare's Cache API for edge caching of search results, stream probes, and dynamic mirror rankings.
 
 ## API Endpoints
 
