@@ -214,4 +214,16 @@ export default {
 
     return emptyResponse(404);
   },
+
+  async scheduled(_event, env, rawCtx) {
+    const edgeCacheEnabled = isEdgeCacheAvailable();
+    const subrequests = { used: 0, limit: MAX_SUBREQUESTS_PER_INVOCATION };
+    const inFlight = new Map();
+    const ctx =
+      rawCtx && typeof rawCtx.waitUntil === "function"
+        ? { waitUntil: (promise) => rawCtx.waitUntil(promise), edgeCacheEnabled, subrequests, inFlight }
+        : { edgeCacheEnabled, subrequests, inFlight };
+    await hydrateSourceMetrics(edgeCacheEnabled, ctx);
+    await runLiveBenchmark(ctx, env, edgeCacheEnabled);
+  },
 };

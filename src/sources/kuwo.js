@@ -13,6 +13,7 @@ import { isCircuitOpen, isMirrorCoolingDown, recordSourceLatency } from "../metr
 import {
   classifyJsonMirrorFailure,
   fetchJsonWithStatus,
+  probeMirrorPool,
   readCappedBytes,
   redirectMirrorOutcome,
   resolveRedirectMirror,
@@ -290,12 +291,8 @@ export async function searchKuwo(q, ctx = null, { ignoreCircuit = false, env = n
   return out;
 }
 
-async function resolveKuwo(
-  id,
-  { preferFastCd = false, hasFallback = false, prewarm = false, excludeMirrors = null, signal = null, ctx = null, env = null } = {},
-) {
+function buildKwMirrors(id, { preferFastCd = false, hasFallback = false, ctx = null, env = null } = {}) {
   const encId = encodeURIComponent(id);
-  const totalBudgetMs = prewarm ? 3200 : hasFallback ? 4200 : 6200;
   const buildKwDoc = (href, rawBr) => ({
     url: href,
     br: parseBitrateKbps(rawBr) || 950,
@@ -380,7 +377,7 @@ async function resolveKuwo(
     },
   });
 
-  const mirrors = [
+  return [
     makeLxKuwoMirror("kxwa", getNeteaseKxwaBase(env), {
       pinned: !preferFastCd && !isMirrorCoolingDown("kw", "kxwa"),
     }),
@@ -393,7 +390,14 @@ async function resolveKuwo(
     jsonKuwoMirror("haitangw-cc", getKuwoHaitangwCcBase(env), hasFallback ? 2400 : 3400),
     jsonKuwoMirror("nxinxz", getKuwoNxinxzBase(env), hasFallback ? 2400 : 3600),
   ];
+}
 
+async function resolveKuwo(
+  id,
+  { preferFastCd = false, hasFallback = false, prewarm = false, excludeMirrors = null, signal = null, ctx = null, env = null } = {},
+) {
+  const totalBudgetMs = prewarm ? 3200 : hasFallback ? 4200 : 6200;
+  const mirrors = buildKwMirrors(id, { preferFastCd, hasFallback, ctx, env });
   return runMirrorPool("kw", mirrors, {
     totalBudgetMs,
     // In Hi-Res mode, give kxwa (only HIRFLAC 24/96 mirror) headroom before hedging lossless-only haitangw.
@@ -402,6 +406,14 @@ async function resolveKuwo(
     allowLastResort: !prewarm,
     excludeMirrors,
     parentSignal: signal,
+    ctx,
+  });
+}
+
+export function probeKwMirrors(id, ctx, env = null) {
+  if (!id) return Promise.resolve();
+  return probeMirrorPool("kw", buildKwMirrors(id, { preferFastCd: true, hasFallback: true, ctx, env }), {
+    timeoutMs: 2000,
     ctx,
   });
 }

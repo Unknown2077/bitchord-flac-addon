@@ -251,6 +251,11 @@ function persistMirrorMetrics(ctx, { force = false } = {}) {
   );
 }
 
+export function flushBenchmarkMetrics(ctx) {
+  persistSourceMetrics(ctx, { force: true });
+  persistMirrorMetrics(ctx, { force: true });
+}
+
 export function isCircuitOpen(source, now = Date.now()) {
   const stat = sourceStats.get(source);
   if (!stat || !stat.circuitUntil) return false;

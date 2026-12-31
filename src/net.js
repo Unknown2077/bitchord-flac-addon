@@ -4,6 +4,7 @@ import {
   MIRROR_HEDGE_DELAY_MS,
   consumeSubrequest,
   raceWithTimeout,
+  remainingSubrequests,
 } from "./config.js";
 import {
   getMirrorCooldownUntil,
@@ -308,7 +309,7 @@ export async function resolveRedirectMirror(
           };
         }
       }
-      const catalogMiss = !endpointBroken && (res.status === 200 || (res.status === 404 && isObj));
+      const catalogMiss = !endpointBroken && isObj && (res.status === 200 || res.status === 404);
       return {
         href: "",
         status: res.status,
@@ -461,6 +462,9 @@ export async function runMirrorPool(
     if (parentSignal?.aborted || signal?.aborted) {
       return Promise.resolve({ doc: null, status: 0, ms: 0, aborted: true });
     }
+    if (remainingSubrequests(ctx) <= 0) {
+      return Promise.resolve({ doc: null, status: 0, ms: 0, skipped: true });
+    }
     const timeout = remainingMs(mirror.timeoutMs || 2200);
     if (!timeout) return Promise.resolve({ doc: null, status: 0, ms: 0, skipped: true });
     consumeSubrequest(ctx);
@@ -477,86 +481,97 @@ export async function runMirrorPool(
     }
   };
 
-  let nextIdx = 0;
-  if (active.length >= 2 && hedgeDelayMs > 0) {
-    const m0 = active[0];
-    const m1 = active[1];
-    const ctrl0 = makeLinkedController();
-    const p0 = invokeMirror(m0, ctrl0.signal);
-    const HEDGE_TICK = Symbol("hedge");
-    const first = await raceWithTimeout(p0, hedgeDelayMs, HEDGE_TICK);
-    if (parentSignal?.aborted) {
-      ctrl0.abort();
-      trackAborted(p0);
-      return null;
-    }
-    if (first !== HEDGE_TICK) {
-      const winner0 = applyOutcome(m0, first);
-      if (winner0) {
-        recordSourceLatency(source, Date.now() - t0, true, first.status || 200, ctx, "stream");
-        return winner0;
-      }
-      nextIdx = 1;
-    } else if (Date.now() - t0 < totalBudgetMs) {
-      const ctrl1 = makeLinkedController();
-      const p1 = invokeMirror(m1, ctrl1.signal);
-      nextIdx = 2;
-      const tagged0 = p0.then((out) => ({ slot: 0, mirror: m0, out }));
-      const tagged1 = p1.then((out) => ({ slot: 1, mirror: m1, out }));
-      const firstDone = await Promise.race([tagged0, tagged1]);
-      const winnerA = applyOutcome(firstDone.mirror, firstDone.out);
-      if (winnerA) {
-        const loserCtrl = firstDone.slot === 0 ? ctrl1 : ctrl0;
-        const loserPromise = firstDone.slot === 0 ? p1 : p0;
-        try {
-          loserCtrl.abort();
-        } catch {
-          // ignore
-        }
-        trackAborted(loserPromise);
-        recordSourceLatency(source, Date.now() - t0, true, firstDone.out.status || 200, ctx, "stream");
-        return winnerA;
-      }
-      const secondPromise = firstDone.slot === 0 ? tagged1 : tagged0;
-      const waitRem = Math.max(0, totalBudgetMs - (Date.now() - t0));
-      const SECOND_TIMEOUT = Symbol("second_timeout");
-      const secondDone =
-        waitRem >= 100 ? await raceWithTimeout(secondPromise, waitRem, SECOND_TIMEOUT) : SECOND_TIMEOUT;
-      if (secondDone === SECOND_TIMEOUT) {
-        const slowCtrl = firstDone.slot === 0 ? ctrl1 : ctrl0;
-        try {
-          slowCtrl.abort();
-        } catch {
-          // ignore
-        }
-        trackAborted(secondPromise);
-      } else {
-        const winnerB = applyOutcome(secondDone.mirror, secondDone.out);
-        if (winnerB) {
-          recordSourceLatency(source, Date.now() - t0, true, secondDone.out.status || 200, ctx, "stream");
-          return winnerB;
-        }
-      }
-    } else {
+  const abortAllInFlight = (inFlight) => {
+    for (const entry of inFlight.values()) {
       try {
-        ctrl0.abort();
+        entry.ctrl.abort();
       } catch {
         // ignore
       }
-      trackAborted(p0);
-      nextIdx = active.length;
+      trackAborted(entry.promise);
     }
-  }
+    inFlight.clear();
+  };
 
-  for (let i = nextIdx; i < active.length; i += 1) {
-    if (parentSignal?.aborted || Date.now() - t0 >= totalBudgetMs) break;
-    const mirror = active[i];
-    const out = await invokeMirror(mirror, parentSignal);
-    if (out.skipped || out.aborted) break;
-    const winner = applyOutcome(mirror, out);
+  // Rolling hedged pool: keeps up to 2 mirrors racing (staggered by hedgeDelayMs) across the full mirror list
+  // so a slow/dead mirror mid-pool never stalls faster mirrors behind it.
+  const maxInFlight = hedgeDelayMs > 0 ? 2 : 1;
+  const inFlight = new Map();
+  let nextIdx = 0;
+  let nextSlot = 0;
+  let nextHedgeAt = 0;
+
+  const launchNext = () => {
+    if (nextIdx >= active.length || parentSignal?.aborted || Date.now() - t0 >= totalBudgetMs) return false;
+    const mirror = active[nextIdx++];
+    const slot = nextSlot++;
+    const ctrl = makeLinkedController();
+    const rawPromise = invokeMirror(mirror, ctrl.signal);
+    const tagged = rawPromise.then((out) => ({ slot, mirror, out }));
+    inFlight.set(slot, { slot, mirror, ctrl, promise: rawPromise, tagged });
+    if (hedgeDelayMs > 0) {
+      nextHedgeAt = Date.now() + hedgeDelayMs;
+    }
+    return true;
+  };
+
+  while (nextIdx < active.length || inFlight.size > 0) {
+    if (parentSignal?.aborted) {
+      abortAllInFlight(inFlight);
+      return null;
+    }
+    const remBudget = totalBudgetMs - (Date.now() - t0);
+    if (remBudget <= 0) {
+      abortAllInFlight(inFlight);
+      break;
+    }
+
+    if (inFlight.size === 0) {
+      if (!launchNext()) break;
+    }
+
+    const canHedge = inFlight.size < maxInFlight && nextIdx < active.length && remainingSubrequests(ctx) >= 3;
+    const hedgeWait = canHedge ? Math.max(0, nextHedgeAt - Date.now()) : remBudget;
+    if (canHedge && hedgeWait === 0) {
+      launchNext();
+      continue;
+    }
+
+    const isHedgeTick = canHedge && hedgeWait <= remBudget;
+    const waitMs = Math.min(remBudget, hedgeWait);
+    const TICK = Symbol("tick");
+    const racing = Promise.race([...inFlight.values()].map((e) => e.tagged));
+    const settled = await raceWithTimeout(racing, waitMs, TICK);
+
+    if (parentSignal?.aborted) {
+      abortAllInFlight(inFlight);
+      return null;
+    }
+    if (settled === TICK) {
+      if (isHedgeTick && Date.now() - t0 < totalBudgetMs) {
+        launchNext();
+        continue;
+      }
+      abortAllInFlight(inFlight);
+      break;
+    }
+
+    inFlight.delete(settled.slot);
+    const winner = applyOutcome(settled.mirror, settled.out);
     if (winner) {
-      recordSourceLatency(source, Date.now() - t0, true, out.status || 200, ctx, "stream");
+      abortAllInFlight(inFlight);
+      recordSourceLatency(source, Date.now() - t0, true, settled.out.status || 200, ctx, "stream");
       return winner;
+    }
+
+    // Current mirror finished without lossless: immediately backfill a free slot without waiting another hedgeDelayMs.
+    if (
+      inFlight.size < maxInFlight &&
+      nextIdx < active.length &&
+      Date.now() - t0 < totalBudgetMs &&
+      (inFlight.size === 0 || remainingSubrequests(ctx) >= 3)
+    ) {
+      launchNext();
     }
   }
 
@@ -581,4 +596,35 @@ export async function runMirrorPool(
     recordSourceLatency(source, Date.now() - t0, false, failureStatus, ctx, "stream");
   }
   return null;
+}
+
+export async function probeMirrorPool(source, mirrors, { timeoutMs = 2000, ctx = null } = {}) {
+  if (!Array.isArray(mirrors) || mirrors.length === 0) return;
+  await Promise.allSettled(
+    mirrors.map(async (mirror) => {
+      if (remainingSubrequests(ctx) <= 0) return;
+      consumeSubrequest(ctx);
+      const t0 = Date.now();
+      let out;
+      try {
+        out = await mirror.run(Math.min(timeoutMs, mirror.timeoutMs || timeoutMs), null);
+      } catch {
+        out = { doc: null, status: 0, ms: Date.now() - t0 };
+      }
+      if (!out || out.skipped || out.aborted) return;
+      const ms = out.ms || Date.now() - t0;
+      // Omit ctx here so parallel probes never race on putEdgeCache; caller flushes once via flushBenchmarkMetrics(ctx).
+      if (out.doc?.url) {
+        recordMirrorResult(source, mirror.name, ms, true, out.status || 200);
+      } else if (out.endpointBroken) {
+        recordMirrorResult(source, mirror.name, ms, false, out.status, { endpointBroken: true });
+      } else if (isRetryableUpstreamStatus(out.status)) {
+        recordMirrorResult(source, mirror.name, ms, false, out.status);
+      } else if (out.catalogMiss) {
+        recordMirrorResult(source, mirror.name, ms, true, out.status || 200);
+      } else {
+        recordMirrorResult(source, mirror.name, ms, false, out.status);
+      }
+    }),
+  );
 }

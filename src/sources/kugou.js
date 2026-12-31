@@ -10,7 +10,7 @@ import {
 } from "../config.js";
 import { getCachedDirectDoc } from "../cache.js";
 import { isCircuitOpen, isMirrorCoolingDown, recordSourceLatency } from "../metrics.js";
-import { classifyJsonMirrorFailure, fetchJsonWithStatus, runMirrorPool } from "../net.js";
+import { classifyJsonMirrorFailure, fetchJsonWithStatus, probeMirrorPool, runMirrorPool } from "../net.js";
 import {
   decodeHtmlEntities,
   durationSeconds,
@@ -107,12 +107,8 @@ export async function searchKugou(q, ctx = null, { ignoreCircuit = false, env = 
   return out;
 }
 
-async function resolveKugou(
-  id,
-  { preferFastCd = false, hasFallback = false, prewarm = false, excludeMirrors = null, signal = null, ctx = null, env = null } = {},
-) {
+function buildKgMirrors(id, { preferFastCd = false, hasFallback = false, ctx = null, env = null } = {}) {
   const encId = encodeURIComponent(id);
-  const totalBudgetMs = prewarm ? 2800 : hasFallback ? 3600 : 5200;
   const extractCleanFlac = (res) => {
     if (!res.ok || res.data?.code !== 200) return null;
     const href = normalizeAudioHref(res.data?.url);
@@ -188,7 +184,15 @@ async function resolveKugou(
     // yy1.zddyr.top returns 525/timeout on quality=hires; keep backup mirror on quality=flac for reliable lossless failover.
     mirrors.push(makeKxwaMirror("kxwa-backup", backupBase, { flacOnly: true }));
   }
+  return mirrors;
+}
 
+async function resolveKugou(
+  id,
+  { preferFastCd = false, hasFallback = false, prewarm = false, excludeMirrors = null, signal = null, ctx = null, env = null } = {},
+) {
+  const totalBudgetMs = prewarm ? 2800 : hasFallback ? 3600 : 5200;
+  const mirrors = buildKgMirrors(id, { preferFastCd, hasFallback, ctx, env });
   return runMirrorPool("kg", mirrors, {
     totalBudgetMs,
     hedgeDelayMs: preferFastCd ? MIRROR_HEDGE_DELAY_MS : 1800,
@@ -196,6 +200,14 @@ async function resolveKugou(
     allowLastResort: !prewarm,
     excludeMirrors,
     parentSignal: signal,
+    ctx,
+  });
+}
+
+export function probeKgMirrors(id, ctx, env = null) {
+  if (!id) return Promise.resolve();
+  return probeMirrorPool("kg", buildKgMirrors(id, { preferFastCd: true, hasFallback: true, ctx, env }), {
+    timeoutMs: 2000,
     ctx,
   });
 }

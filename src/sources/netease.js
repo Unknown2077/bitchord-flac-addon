@@ -16,6 +16,7 @@ import {
   fetchJsonWithStatus,
   isRetryableUpstreamStatus,
   postJsonWithStatus,
+  probeMirrorPool,
   redirectMirrorOutcome,
   resolveRedirectMirror,
   runMirrorPool,
@@ -29,6 +30,7 @@ import {
   getNeteaseKxwaBase,
   getNeteaseQijieyaBase,
   getNeteaseSearchUrl,
+  getNeteaseZddyrBase,
   isCleanUnencryptedAudio,
   isExplicitLossyUrl,
   isLosslessAudioUrl,
@@ -130,12 +132,8 @@ export async function searchGdNetease(q, ctx = null, { ignoreCircuit = false, en
   return out;
 }
 
-async function resolveGdNetease(
-  id,
-  { preferFastCd = false, hasFallback = false, prewarm = false, excludeMirrors = null, signal = null, ctx = null, env = null } = {},
-) {
+function buildGdMirrors(id, { preferFastCd = false, hasFallback = false, ctx = null, env = null } = {}) {
   const encId = encodeURIComponent(id);
-  const totalBudgetMs = prewarm ? 3000 : hasFallback ? 4800 : 8000;
   const fallbackBr = preferFastCd ? 950 : 1800;
   const hasCustomGdBase = getGdBase(env) !== DEFAULT_GD_BASE;
   const buildDoc = (href, rawBr = 0, extra = {}) => {
@@ -146,54 +144,55 @@ async function resolveGdNetease(
     return { ...extra, url: href, br, _losslessCandidate: isFlac || (!isLossy && br >= MIN_LOSSLESS_FLAC_KBPS) };
   };
 
-  const mirrors = [
-    {
-      name: "kxwa",
-      timeoutMs: 2100,
-      run: async (timeout, signal) => {
-        const t0 = Date.now();
-        const base = getNeteaseKxwaBase(env);
-        const requestedQuality = preferFastCd ? "flac" : "hires";
-        const url = `${base}/?source=wy&songmid=${encId}&quality=${requestedQuality}`;
-        const res = await fetchJsonWithStatus(url, timeout, { "user-agent": LX_MUSIC_UA }, { signal });
-        let firstLossy = null;
-        if (res.ok && res.data?.code === 200) {
-          const href = normalizeAudioHref(res.data?.url);
-          if (isCleanUnencryptedAudio(res.data, href)) {
-            const doc = buildDoc(href, res.data?.br);
-            if (doc._losslessCandidate) {
-              return { doc, status: res.status, ms: Date.now() - t0 };
-            }
-            firstLossy = doc;
+  const makeLxNeteaseMirror = (name, base, { flacOnly = false, timeoutMs = 2100 } = {}) => ({
+    name,
+    timeoutMs,
+    run: async (timeout, signal) => {
+      const t0 = Date.now();
+      const requestedQuality = preferFastCd || flacOnly ? "flac" : "hires";
+      const url = `${base}/?source=wy&songmid=${encId}&quality=${requestedQuality}`;
+      const res = await fetchJsonWithStatus(url, timeout, { "user-agent": LX_MUSIC_UA }, { signal });
+      let firstLossy = null;
+      if (res.ok && res.data?.code === 200) {
+        const href = normalizeAudioHref(res.data?.url);
+        if (isCleanUnencryptedAudio(res.data, href)) {
+          const doc = buildDoc(href, res.data?.br);
+          if (doc._losslessCandidate) {
+            return { doc, status: res.status, ms: Date.now() - t0 };
           }
+          firstLossy = doc;
         }
-        const fail = classifyJsonMirrorFailure(res);
-        if (requestedQuality === "hires" && (firstLossy || fail.catalogMiss)) {
-          const rem = timeout - (Date.now() - t0);
-          if (rem >= 350) {
-            const flacUrl = `${base}/?source=wy&songmid=${encId}&quality=flac`;
-            consumeSubrequest(ctx);
-            const resFlac = await fetchJsonWithStatus(flacUrl, rem, { "user-agent": LX_MUSIC_UA }, { signal });
-            if (resFlac.ok && resFlac.data?.code === 200) {
-              const href = normalizeAudioHref(resFlac.data?.url);
-              if (isCleanUnencryptedAudio(resFlac.data, href)) {
-                const flacDoc = buildDoc(href, resFlac.data?.br);
-                if (flacDoc._losslessCandidate) {
-                  return { doc: flacDoc, status: resFlac.status, ms: Date.now() - t0 };
-                }
-                if (!firstLossy || (Number(flacDoc.br) || 0) > (Number(firstLossy.br) || 0)) {
-                  firstLossy = flacDoc;
-                }
+      }
+      const fail = classifyJsonMirrorFailure(res);
+      if (requestedQuality === "hires" && (firstLossy || fail.catalogMiss)) {
+        const rem = timeout - (Date.now() - t0);
+        if (rem >= 350) {
+          const flacUrl = `${base}/?source=wy&songmid=${encId}&quality=flac`;
+          consumeSubrequest(ctx);
+          const resFlac = await fetchJsonWithStatus(flacUrl, rem, { "user-agent": LX_MUSIC_UA }, { signal });
+          if (resFlac.ok && resFlac.data?.code === 200) {
+            const href = normalizeAudioHref(resFlac.data?.url);
+            if (isCleanUnencryptedAudio(resFlac.data, href)) {
+              const flacDoc = buildDoc(href, resFlac.data?.br);
+              if (flacDoc._losslessCandidate) {
+                return { doc: flacDoc, status: resFlac.status, ms: Date.now() - t0 };
+              }
+              if (!firstLossy || (Number(flacDoc.br) || 0) > (Number(firstLossy.br) || 0)) {
+                firstLossy = flacDoc;
               }
             }
           }
         }
-        if (firstLossy) {
-          return { doc: firstLossy, status: res.status || 200, ms: Date.now() - t0 };
-        }
-        return { doc: null, ms: Date.now() - t0, ...fail };
-      },
+      }
+      if (firstLossy) {
+        return { doc: firstLossy, status: res.status || 200, ms: Date.now() - t0 };
+      }
+      return { doc: null, ms: Date.now() - t0, ...fail };
     },
+  });
+
+  const mirrors = [
+    makeLxNeteaseMirror("kxwa", getNeteaseKxwaBase(env), { timeoutMs: 2100 }),
     {
       name: "bileizhen",
       timeoutMs: 2100,
@@ -204,6 +203,22 @@ async function resolveGdNetease(
         return redirectMirrorOutcome(out, (href) => buildDoc(href, 0));
       },
     },
+    {
+      name: "gdstudio",
+      pinned: hasCustomGdBase,
+      timeoutMs: hasFallback ? 1800 : 2600,
+      run: async (timeout, signal) => {
+        const br = preferFastCd ? 740 : 999;
+        const url = `${getGdBase(env)}?types=url&source=netease&id=${encId}&br=${br}`;
+        const res = await fetchJsonWithStatus(url, timeout, GD_HEADERS, { signal });
+        const href = res.ok ? normalizeAudioHref(res.data?.url) : "";
+        if (isCleanUnencryptedAudio(res.data, href)) {
+          return { doc: buildDoc(href, res.data?.br, res.data), status: res.status, ms: res.ms };
+        }
+        return { doc: null, ms: res.ms, ...classifyJsonMirrorFailure(res) };
+      },
+    },
+    makeLxNeteaseMirror("zddyr", getNeteaseZddyrBase(env), { flacOnly: true, timeoutMs: 2200 }),
     {
       name: "jfjt",
       timeoutMs: 2300,
@@ -239,29 +254,30 @@ async function resolveGdNetease(
         return redirectMirrorOutcome(out, (href) => buildDoc(href, 0));
       },
     },
-    {
-      name: "gdstudio",
-      pinned: hasCustomGdBase,
-      timeoutMs: hasFallback ? 1800 : 2600,
-      run: async (timeout, signal) => {
-        const br = preferFastCd ? 740 : 999;
-        const url = `${getGdBase(env)}?types=url&source=netease&id=${encId}&br=${br}`;
-        const res = await fetchJsonWithStatus(url, timeout, GD_HEADERS, { signal });
-        const href = res.ok ? normalizeAudioHref(res.data?.url) : "";
-        if (isCleanUnencryptedAudio(res.data, href)) {
-          return { doc: buildDoc(href, res.data?.br, res.data), status: res.status, ms: res.ms };
-        }
-        return { doc: null, ms: res.ms, ...classifyJsonMirrorFailure(res) };
-      },
-    },
   ];
+  return mirrors;
+}
 
+async function resolveGdNetease(
+  id,
+  { preferFastCd = false, hasFallback = false, prewarm = false, excludeMirrors = null, signal = null, ctx = null, env = null } = {},
+) {
+  const totalBudgetMs = prewarm ? 3000 : hasFallback ? 4800 : 8000;
+  const mirrors = buildGdMirrors(id, { preferFastCd, hasFallback, ctx, env });
   return runMirrorPool("gd", mirrors, {
     totalBudgetMs,
     maxMirrors: prewarm ? 2 : 0,
     allowLastResort: !prewarm,
     excludeMirrors,
     parentSignal: signal,
+    ctx,
+  });
+}
+
+export function probeGdMirrors(id, ctx, env = null) {
+  if (!id) return Promise.resolve();
+  return probeMirrorPool("gd", buildGdMirrors(id, { preferFastCd: true, hasFallback: true, ctx, env }), {
+    timeoutMs: 2000,
     ctx,
   });
 }

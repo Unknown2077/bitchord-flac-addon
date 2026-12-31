@@ -28,11 +28,11 @@ import {
   matchesExactCjkArtist,
 } from "./bridge.js";
 import { probeDirectTrack } from "./media.js";
-import { getBenchmarkSnapshot, getSearchFailureSeq, isCircuitOpen } from "./metrics.js";
+import { flushBenchmarkMetrics, getBenchmarkSnapshot, getSearchFailureSeq, isCircuitOpen } from "./metrics.js";
 import { rankAndFilterTracks, relevanceScore } from "./ranking.js";
-import { getKgDoc, searchKugou } from "./sources/kugou.js";
-import { getKwDoc, searchKuwo } from "./sources/kuwo.js";
-import { getGdDoc, searchGdNetease } from "./sources/netease.js";
+import { getKgDoc, probeKgMirrors, searchKugou } from "./sources/kugou.js";
+import { getKwDoc, probeKwMirrors, searchKuwo } from "./sources/kuwo.js";
+import { getGdDoc, probeGdMirrors, searchGdNetease } from "./sources/netease.js";
 import {
   artistMatchesTargetSet,
   cleanSearchQuery,
@@ -98,15 +98,33 @@ function prewarmTopTracks(tracks, ctx, preferFastCd, env, edgeCacheEnabled = tru
 
 export async function runLiveBenchmark(ctx, env, edgeCacheEnabled = true) {
   return cached(
-    "benchmark:active:v2",
+    "benchmark:active:v3",
     TTL_ACTIVE_BENCHMARK_MS,
     async () => {
-      const query = "beethoven";
-      await Promise.all([
+      const query = "hotel california";
+      const [gdRows, kwRows, kgRows] = await Promise.all([
         safeList(() => searchGdNetease(query, ctx, { ignoreCircuit: true, env })),
         safeList(() => searchKuwo(query, ctx, { ignoreCircuit: true, env })),
         safeList(() => searchKugou(query, ctx, { ignoreCircuit: true, env })),
       ]);
+      const pickId = (rows) => {
+        for (const row of rows || []) {
+          const decoded = decodeId(row?.id);
+          if (decoded?.i) return decoded.i;
+        }
+        return "";
+      };
+      if (remainingSubrequests(ctx) >= 18) {
+        const gdId = pickId(gdRows);
+        const kwId = pickId(kwRows);
+        const kgId = pickId(kgRows);
+        await Promise.all([
+          gdId ? probeGdMirrors(gdId, ctx, env) : Promise.resolve(),
+          kwId ? probeKwMirrors(kwId, ctx, env) : Promise.resolve(),
+          kgId ? probeKgMirrors(kgId, ctx, env) : Promise.resolve(),
+        ]);
+      }
+      flushBenchmarkMetrics(ctx);
       return getBenchmarkSnapshot();
     },
     { ctx, edgeCacheEnabled },

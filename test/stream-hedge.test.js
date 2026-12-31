@@ -355,3 +355,161 @@ test("Hi-Res stream hedge does not let fast 16-bit fallback abort slow 24-bit pr
     resetSourceMetrics();
   }
 });
+
+test("Dynamic mirror self-healing: empty-200 redirect trips cooldown, rolling cascade hedge beats mid-pool stall, and /benchmark?probe=1 populates mirrors", async () => {
+  resetSourceMetrics();
+  resetMirrorMetrics();
+  const origFetch = globalThis.fetch;
+  const flac16 = buildFlacHeader({ sampleRate: 44100, channels: 2, bitDepth: 16, totalSamples: 44100 * 200 });
+  try {
+    let jfjtAborted = false;
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      // 1. Live /benchmark?probe=1 search responses
+      if (u.includes("music.163.com/api/cloudsearch/pc")) {
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            result: { songs: [{ id: 991001, name: "Hotel California", ar: [{ name: "Eagles" }], dt: 391000 }] },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("search.kuwo.cn/r.s")) {
+        return new Response(
+          JSON.stringify({
+            abslist: [
+              {
+                MUSICRID: "MUSIC_992001",
+                SONGNAME: "Hotel California",
+                ARTIST: "Eagles",
+                DURATION: "391",
+                FORMATS: "MP3128|FLAC",
+                MINFO: "level:ff,bitrate:2000,format:flac,size:30Mb",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("mobiles.kugou.com/api/v3/search/song")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              info: [
+                {
+                  songname: "Hotel California",
+                  singername: "Eagles",
+                  hash: "993001HASH",
+                  sqhash: "993001HASH",
+                  sqfilesize: 30000000,
+                  duration: 391,
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      // 2. Mirror probe behaviors: qijieya returns empty HTTP 200 (broken!), kxwa/bileizhen 502, jfjt stalls, gdstudio fast 200!
+      if (u.includes("api.qijieya.cn/meting")) {
+        return new Response("", { status: 200 });
+      }
+      if (u.includes("yy.kxwa.top") || u.includes("api.bileizhen.top") || u.includes("yy1.zddyr.top")) {
+        if (u.includes("991001") || u.includes("cascade-gd-1")) {
+          return new Response("bad gateway", { status: 502 });
+        }
+        if (u.includes("992001") || u.includes("993001HASH")) {
+          return new Response(
+            JSON.stringify({ code: 200, url: "https://cdn.kugou.com/probe-ok.flac", br: 980 }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+      }
+      if (u.includes("dm.jfjt.cc/Song_V1")) {
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, 1400);
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              jfjtAborted = true;
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true },
+          );
+        });
+        if (init?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+        return new Response("timeout", { status: 504 });
+      }
+      if (u.includes("music-api.gdstudio.xyz/api.php") && u.includes("id=cascade-gd-1")) {
+        return new Response(
+          JSON.stringify({ url: "https://m701.music.126.net/cascade-fast.flac", br: 999 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("music-api.gdstudio.xyz/api.php") && u.includes("id=991001")) {
+        return new Response(
+          JSON.stringify({ url: "https://m701.music.126.net/probe-gd.flac", br: 999 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u === "https://m701.music.126.net/cascade-fast.flac") {
+        return new Response(flac16, {
+          status: 206,
+          headers: { "content-type": "audio/flac", "content-range": "bytes 0-25/24000000" },
+        });
+      }
+      if (u.includes("musicapi.haitangw.net") || u.includes("music.haitangw.cc") || u.includes("music.nxinxz.com")) {
+        return new Response(
+          JSON.stringify({ code: 200, data: { url: "https://car-lv.kuwo.cn/probe-kw.flac", br: 950 } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    // Part A: /benchmark?probe=1 populates stream mirrors and records qijieya empty-200 as a failure (not healthy).
+    const probeRes = await worker.fetch(new Request("https://example.workers.dev/benchmark?probe=1"));
+    assert.equal(probeRes.status, 200);
+    const probeJson = await probeRes.json();
+    const gdstudioAfterProbe = probeJson.mirrors.gd.find((m) => m.mirror === "gdstudio");
+    const qijieyaAfterProbe = probeJson.mirrors.gd.find((m) => m.mirror === "qijieya");
+    assert.ok(gdstudioAfterProbe.samples >= 1, "Expected gdstudio mirror to be probed by /benchmark?probe=1");
+    assert.equal(probeJson.mirrors.gd[0].mirror, "gdstudio", "Expected fastest probed mirror gdstudio to climb to #1");
+    assert.ok(qijieyaAfterProbe.failures >= 1, "Expected empty HTTP 200 from qijieya to count as a mirror failure");
+    assert.ok(
+      probeJson.mirrors.kw.every((m) => m.samples >= 1),
+      "Expected all 5 Kuwo mirrors to be probed by /benchmark?probe=1",
+    );
+    assert.ok(
+      probeJson.mirrors.kg.every((m) => m.samples >= 1),
+      "Expected all 2 Kugou mirrors to be probed by /benchmark?probe=1",
+    );
+
+    // Part B: Rolling cascade hedge — even if kxwa, bileizhen, zddyr fail and jfjt stalls 1400ms before gdstudio,
+    // gdstudio still wins via rolling hedge and aborts slow jfjt!
+    resetSourceMetrics();
+    resetMirrorMetrics();
+    // Make jfjt rank ahead of gdstudio initially so jfjt is tried before gdstudio.
+    recordMirrorResult("gd", "jfjt", 100, true, 200);
+    recordMirrorResult("gd", "gdstudio", 900, true, 200);
+    const pending = [];
+    const t0 = Date.now();
+    const res = await worker.fetch(
+      new Request(`https://example.workers.dev/stream/${encodeId({ s: "gd", i: "cascade-gd-1", d: 200 })}?quality=lossless`),
+      {},
+      { waitUntil: (p) => pending.push(p) },
+    );
+    const elapsed = Date.now() - t0;
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).url, "https://m701.music.126.net/cascade-fast.flac");
+    assert.ok(elapsed < 1100, `Expected rolling cascade hedge to beat 1400ms jfjt stall, took ${elapsed}ms`);
+    await Promise.allSettled(pending);
+    assert.equal(jfjtAborted, true, "Expected stalling jfjt mirror to be aborted once gdstudio won");
+  } finally {
+    globalThis.fetch = origFetch;
+    resetSourceMetrics();
+    resetMirrorMetrics();
+  }
+});

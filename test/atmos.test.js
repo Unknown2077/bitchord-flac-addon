@@ -206,6 +206,12 @@ test("Dolby Atmos (?atmos=auto): wins over stereo FLAC via fb gd ref, aborts ste
         });
       }
 
+      if (u.includes("api.bileizhen.top/api/netease")) {
+        return new Response(JSON.stringify({ success: false, message: "not found" }), {
+          status: 404,
+          headers: { "content-type": "application/json" },
+        });
+      }
       return new Response(null, { status: 404 });
     };
 
@@ -299,12 +305,19 @@ test("Dolby Atmos (?atmos=auto): wins over stereo FLAC via fb gd ref, aborts ste
     // F. Expired cached Dolby Atmos URL (403) evicts cache and refreshes cleanly; if bileizhen returns the SAME 403 URL, cache stays evicted (not re-poisoned).
     const expireId = encodeId({ s: "gd", i: "atmos-expire-4", d: 200 });
     setL1("dolby:gd:v1:atmos-expire-4", { url: "https://m801.music.126.net/jdymusic/stale-403.mp4", _mirror: "bileizhen" }, 60_000);
-    const exp2 = await worker.fetch(new Request(`https://example.workers.dev/stream/${expireId}?atmos=auto`));
+    const expPending = [];
+    const exp2 = await worker.fetch(
+      new Request(`https://example.workers.dev/stream/${expireId}?atmos=auto`),
+      {},
+      { waitUntil: (p) => expPending.push(p) },
+    );
+    await Promise.allSettled(expPending);
     assert.equal(exp2.status, 200);
     assert.equal((await exp2.json()).url, "https://m801.music.126.net/jdymusic/fresh-ok.mp4");
     assert.equal(expiredRefreshCount, 1);
 
     // G. moov-at-tail Dolby Atmos MP4 succeeds via 32KB tail probe; stereo av3a MP4 is rejected immediately as mp4_lossy with 0 tail probes.
+    resetSourceMetrics();
     let av3aTailCalls = 0;
     const ftypOnlyHead = new Uint8Array(64);
     writeU32BE(ftypOnlyHead, 0, 24);
@@ -340,6 +353,12 @@ test("Dolby Atmos (?atmos=auto): wins over stereo FLAC via fb gd ref, aborts ste
         return new Response(stereoAv3a, {
           status: 206,
           headers: { "content-type": "audio/mp4", "content-range": `bytes 0-${stereoAv3a.length - 1}/12000000` },
+        });
+      }
+      if (u.includes("api.bileizhen.top/api/netease")) {
+        return new Response(JSON.stringify({ success: false, message: "not found" }), {
+          status: 404,
+          headers: { "content-type": "application/json" },
         });
       }
       return new Response(null, { status: 404 });

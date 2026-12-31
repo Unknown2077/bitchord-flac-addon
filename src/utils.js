@@ -408,7 +408,11 @@ export function getNeteaseSearchUrl(env) {
 }
 
 export function getNeteaseKxwaBase(env) {
-  return getEnvUrl(env, "NETEASE_KXWA_BASE", getEnvUrl(env, "NETEASE_ZDDYR_BASE", DEFAULT_NETEASE_KXWA_BASE));
+  return getEnvUrl(env, "NETEASE_KXWA_BASE", DEFAULT_NETEASE_KXWA_BASE);
+}
+
+export function getNeteaseZddyrBase(env) {
+  return getEnvUrl(env, "NETEASE_ZDDYR_BASE", DEFAULT_ZDDYR_LX_BASE);
 }
 
 export function getNeteaseBileizhenBase(env) {

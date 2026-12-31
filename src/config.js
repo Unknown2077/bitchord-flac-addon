@@ -53,7 +53,7 @@ export const TTL_GD_URL_MS = 8 * 60 * 1000;
 export const TTL_SEARCH_FRESH_MS = 10 * 60 * 1000;
 export const TTL_SEARCH_STALE_MS = 60 * 60 * 1000;
 export const TTL_EMPTY_SEARCH_MS = 60 * 1000;
-export const TTL_BENCHMARK_EDGE_MS = 5 * 60 * 1000;
+export const TTL_BENCHMARK_EDGE_MS = 15 * 60 * 1000;
 export const TTL_ACTIVE_BENCHMARK_MS = 30 * 1000;
 export const CIRCUIT_OPEN_MS = 60 * 1000;
 export const RATE_LIMIT_CIRCUIT_MS = 20 * 1000;
@@ -200,22 +200,23 @@ export const BENCHMARK_EDGE_KEY = BENCHMARK_SOURCES_EDGE_KEY;
 
 export const MIRROR_CATALOG = {
   gd: [
-    { name: "kxwa", seedMs: 320, biasMs: 0 },
-    { name: "bileizhen", seedMs: 380, biasMs: 60 },
-    { name: "jfjt", seedMs: 650, biasMs: 220 },
-    { name: "qijieya", seedMs: 1100, biasMs: 500 },
-    { name: "gdstudio", seedMs: 1400, biasMs: 750 },
+    { name: "kxwa", seedMs: 420, biasMs: 0 },
+    { name: "bileizhen", seedMs: 420, biasMs: 20 },
+    { name: "gdstudio", seedMs: 520, biasMs: 260 },
+    { name: "zddyr", seedMs: 660, biasMs: 140 },
+    { name: "jfjt", seedMs: 800, biasMs: 220 },
+    { name: "qijieya", seedMs: 1100, biasMs: 320 },
   ],
   kw: [
     { name: "kxwa", seedMs: 550, biasMs: 0 },
-    { name: "haitangw", seedMs: 750, biasMs: 150 },
-    { name: "zddyr", seedMs: 900, biasMs: 260 },
-    { name: "haitangw-cc", seedMs: 1100, biasMs: 360 },
-    { name: "nxinxz", seedMs: 1400, biasMs: 500 },
+    { name: "haitangw", seedMs: 620, biasMs: 40 },
+    { name: "zddyr", seedMs: 760, biasMs: 80 },
+    { name: "haitangw-cc", seedMs: 840, biasMs: 110 },
+    { name: "nxinxz", seedMs: 1150, biasMs: 160 },
   ],
   kg: [
     { name: "kxwa", seedMs: 550, biasMs: 0 },
-    { name: "kxwa-backup", seedMs: 850, biasMs: 220 },
+    { name: "kxwa-backup", seedMs: 680, biasMs: 50 },
   ],
 };
 
