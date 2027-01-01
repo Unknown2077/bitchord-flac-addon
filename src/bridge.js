@@ -26,6 +26,20 @@ import {
   tokenize,
 } from "./utils.js";
 
+const FEAT_PAREN_RE = /[(\[（【]\s*(?:feat\.?|ft\.?|featuring)\b[^()\[\]（）【】]*[)\]）】]/gi;
+const FEAT_BARE_SUFFIX_RE = /(?<=\S)\s+(?:feat\.|ft\.|featuring\b|(?:feat|ft)\s+)[^()\[\]（）【】\-–—|]*$/i;
+
+export function stripFeatSuffix(text) {
+  const raw = String(text || "").trim();
+  if (!raw) return "";
+  const stripped = raw
+    .replace(FEAT_PAREN_RE, " ")
+    .replace(FEAT_BARE_SUFFIX_RE, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return stripped || raw;
+}
+
 export function extractBilingualTitle(rawTitle, rawArtist = "") {
   const cleaned = String(rawTitle || "").trim();
   if (!cleaned || !CJK_CHAR_RE.test(cleaned) || !LATIN_CHAR_RE.test(cleaned)) return null;
@@ -71,15 +85,21 @@ export function applyBilingualTitleBridge(tracks, bilingual, targetArtist = "") 
     const raw = String(track.title || "").trim();
     if (
       !raw ||
-      !CJK_CHAR_RE.test(raw) ||
-      LATIN_CHAR_RE.test(raw) ||
-      BRIDGE_FORBIDDEN_PUNCT_RE.test(raw) ||
       PENALTY_TAG_REGEXES.some((re) => re.test(raw)) ||
       HARD_PENALTY_TAG_REGEXES.some((re) => re.test(String(track.album || "")))
     ) {
       return track;
     }
-    if (normalizeCjkCore(raw) !== bilingual.cjkCore) return track;
+    const cleanTitle = stripFeatSuffix(raw);
+    if (
+      !cleanTitle ||
+      !CJK_CHAR_RE.test(cleanTitle) ||
+      LATIN_CHAR_RE.test(cleanTitle) ||
+      BRIDGE_FORBIDDEN_PUNCT_RE.test(cleanTitle)
+    ) {
+      return track;
+    }
+    if (normalizeCjkCore(cleanTitle) !== bilingual.cjkCore) return track;
     const rawTrackArtist = String(track.artist || "");
     const isPureCjkTrackArtist = CJK_CHAR_RE.test(rawTrackArtist) && !LATIN_CHAR_RE.test(rawTrackArtist);
     const seedDur = Number(bilingual.seedDuration) || 0;
@@ -95,7 +115,7 @@ export function applyBilingualTitleBridge(tracks, bilingual, targetArtist = "") 
       bilingual.bridgeArtist && isPureCjkTrackArtist
         ? bilingual.bridgeArtist
         : track.artist;
-    return { ...track, title: `${raw} - ${bilingual.latin}`, artist: bridgedArtist };
+    return { ...track, title: `${cleanTitle} - ${bilingual.latin}`, artist: bridgedArtist };
   });
 }
 
@@ -198,21 +218,33 @@ function tokenListMatches(needleTokens, haystackTokens, haystackCompact) {
   return hits;
 }
 
+function foldRomajiLongVowels(compact) {
+  return String(compact || "")
+    .replace(/ou/g, "o")
+    .replace(/oo/g, "o")
+    .replace(/uu/g, "u");
+}
+
 function matchesLatinTitleTokens(latinTitle, normQuery, qTokens, queryArtist) {
   const titleNorm = normalizeText(latinTitle);
   if (!titleNorm) return false;
+  const qTitleOnly = queryArtist ? stripArtistFromQuery(normQuery, queryArtist) : "";
+  const targetTitleNorm = qTitleOnly || normQuery;
+  const targetCompact = targetTitleNorm.replace(/\s+/g, "");
+  const titleCompact = titleNorm.replace(/\s+/g, "");
+  const foldedTarget = foldRomajiLongVowels(targetCompact);
+  if (foldedTarget.length >= 5 && foldedTarget === foldRomajiLongVowels(titleCompact)) {
+    return true;
+  }
+
   const allNorm = normalizeText(`${latinTitle} ${queryArtist || ""}`);
   const allTokens = tokenize(allNorm);
   const allCompact = allNorm.replace(/\s+/g, "");
   const qHits = tokenListMatches(qTokens, allTokens, allCompact);
   if (qHits / qTokens.length < 0.75) return false;
 
-  const qTitleOnly = queryArtist ? stripArtistFromQuery(normQuery, queryArtist) : "";
-  const targetTitleNorm = qTitleOnly || normQuery;
   const targetTitleTokens = tokenize(targetTitleNorm);
   const titleTokens = tokenize(latinTitle);
-  const targetCompact = targetTitleNorm.replace(/\s+/g, "");
-  const titleCompact = titleNorm.replace(/\s+/g, "");
 
   if (titleTokens.length === 0) {
     return targetTitleNorm.split(" ").includes(titleNorm);
@@ -223,6 +255,23 @@ function matchesLatinTitleTokens(latinTitle, normQuery, qTokens, queryArtist) {
   const titleHits = tokenListMatches(titleTokens, targetTitleTokens, targetCompact);
   const queryTitleHits = tokenListMatches(targetTitleTokens, titleTokens, titleCompact);
   return titleHits / titleTokens.length >= 0.75 && queryTitleHits / targetTitleTokens.length >= 0.75;
+}
+
+function findCorroboratedLatinTitle(jaRows, enById, cjkCore, normQ, qTokens, matchArtist) {
+  if (!Array.isArray(jaRows) || !cjkCore) return "";
+  for (const sibJa of jaRows) {
+    const sibJaBase = stripFeatSuffix(String(sibJa?.title || "").split(BRIDGE_FORBIDDEN_PUNCT_RE)[0]);
+    if (!sibJaBase || normalizeCjkCore(sibJaBase) !== cjkCore) continue;
+    const sibEn = enById.get(String(sibJa?.id));
+    const sibEnRaw = String(sibEn?.title || "").trim();
+    if (!sibEnRaw || !LATIN_CHAR_RE.test(sibEnRaw)) continue;
+    const sibEnBase = stripFeatSuffix(sibEnRaw.split(BRIDGE_FORBIDDEN_PUNCT_RE)[0]);
+    if (!sibEnBase || CJK_CHAR_RE.test(sibEnBase)) continue;
+    if (matchesLatinTitleTokens(sibEnBase, normQ, qTokens, matchArtist)) {
+      return sibEnBase;
+    }
+  }
+  return "";
 }
 
 function hasCleanLatinMatchForArtist(rows, getTitle, getArtist, artist, strippedTokens, wantsVariant, sourceFilter = "") {
@@ -240,6 +289,37 @@ function hasCleanLatinMatchForArtist(rows, getTitle, getArtist, artist, stripped
   });
 }
 
+function isArtistDiscographyDump(rows, targetRow, targetIdx, cjkCore, getTitle, getArtist, sourceFilter = "") {
+  if (!Array.isArray(rows) || !rows.length || !targetRow || !cjkCore) return false;
+  const targetArtistSet = collectArtistVariants(getArtist(targetRow));
+  let sameSongHits = 0;
+  const otherCjkCores = new Set();
+  const otherLatinCores = new Set();
+  const limit = Math.min(rows.length, 5);
+  for (let idx = 0; idx < limit; idx += 1) {
+    const other = rows[idx];
+    if (sourceFilter && other?._source && other._source !== sourceFilter) continue;
+    if (!artistMatchesTargetSet(getArtist(other), targetArtistSet)) continue;
+    const otherBase = stripFeatSuffix(String(getTitle(other) || "").split(BRIDGE_FORBIDDEN_PUNCT_RE)[0]);
+    const otherCore = normalizeCjkCore(otherBase);
+    if (!otherBase) continue;
+    if (idx < targetIdx && otherCore !== cjkCore) return true;
+    if (otherCore === cjkCore) {
+      sameSongHits += 1;
+    } else if (CJK_CHAR_RE.test(otherBase) && otherCore) {
+      otherCjkCores.add(otherCore);
+    } else if (LATIN_CHAR_RE.test(otherBase) && otherCore) {
+      otherLatinCores.add(otherCore);
+    }
+  }
+  const otherTotal = otherCjkCores.size + otherLatinCores.size;
+  return (
+    (sameSongHits === 1 && (otherCjkCores.size >= 1 || otherLatinCores.size >= 2)) ||
+    otherCjkCores.size > sameSongHits ||
+    (otherLatinCores.size >= 2 && otherTotal > sameSongHits)
+  );
+}
+
 export function extractCatalogCjkBridge(catalogRows, query) {
   const qTokens = tokenize(query);
   if (!Array.isArray(catalogRows) || !catalogRows.length || qTokens.length < 2 || CJK_CHAR_RE.test(query)) {
@@ -247,44 +327,55 @@ export function extractCatalogCjkBridge(catalogRows, query) {
   }
   const qLower = query.toLowerCase();
   const wantsVariant = PENALTY_TAG_REGEXES.some((re) => re.test(qLower));
-  for (const row of catalogRows) {
-    const rawTitle = String(row?.title || "").trim();
-    const rawArtist = String(row?.artist || "").trim();
-    if (!rawTitle || !rawArtist) continue;
-    if (!CJK_CHAR_RE.test(rawTitle) || LATIN_CHAR_RE.test(rawTitle) || BRIDGE_FORBIDDEN_PUNCT_RE.test(rawTitle)) {
-      continue;
-    }
-    if (CJK_CHAR_RE.test(rawArtist)) continue;
-    if (!wantsVariant && PENALTY_TAG_REGEXES.some((re) => re.test(rawTitle))) {
-      continue;
-    }
-    const stripped = stripArtistFromQuery(query, rawArtist);
-    if (!stripped || !LATIN_CHAR_RE.test(stripped) || CJK_CHAR_RE.test(stripped)) continue;
-    if (
-      hasCleanLatinMatchForArtist(
-        catalogRows,
-        (r) => r?.title,
-        (r) => r?.artist,
-        rawArtist,
-        tokenize(stripped),
-        wantsVariant,
-        row?._source || "",
-      )
-    ) {
-      continue;
-    }
-    const cjkCore = normalizeCjkCore(rawTitle);
-    if (!cjkCore) continue;
-    return {
-      cjk: rawTitle,
-      latin: stripped,
-      cjkCore,
-      artist: rawArtist,
-      bridgeArtist: rawArtist,
-      ...(Number(row?.duration) > 0 ? { seedDuration: Number(row.duration) } : {}),
-    };
+  const row = catalogRows[0];
+  const rawTitle = String(row?.title || "").trim();
+  const rawArtist = String(row?.artist || "").trim();
+  if (!rawTitle || !rawArtist) return null;
+  if (!CJK_CHAR_RE.test(rawTitle) || LATIN_CHAR_RE.test(rawTitle) || BRIDGE_FORBIDDEN_PUNCT_RE.test(rawTitle)) {
+    return null;
   }
-  return null;
+  if (CJK_CHAR_RE.test(rawArtist)) return null;
+  if (!wantsVariant && PENALTY_TAG_REGEXES.some((re) => re.test(rawTitle))) {
+    return null;
+  }
+  const stripped = stripArtistFromQuery(query, rawArtist);
+  if (!stripped || !LATIN_CHAR_RE.test(stripped) || CJK_CHAR_RE.test(stripped)) return null;
+  if (
+    hasCleanLatinMatchForArtist(
+      catalogRows,
+      (r) => r?.title,
+      (r) => r?.artist,
+      rawArtist,
+      tokenize(stripped),
+      wantsVariant,
+      row?._source || "",
+    )
+  ) {
+    return null;
+  }
+  const cjkCore = normalizeCjkCore(rawTitle);
+  if (!cjkCore) return null;
+  if (
+    isArtistDiscographyDump(
+      catalogRows,
+      row,
+      0,
+      cjkCore,
+      (r) => r?.title,
+      (r) => r?.artist,
+      row?._source || "",
+    )
+  ) {
+    return null;
+  }
+  return {
+    cjk: rawTitle,
+    latin: stripped,
+    cjkCore,
+    artist: rawArtist,
+    bridgeArtist: rawArtist,
+    ...(Number(row?.duration) > 0 ? { seedDuration: Number(row.duration) } : {}),
+  };
 }
 
 async function lookupDeezerCjkBridge(query, { ctx = null, env = null, edgeCacheEnabled = true } = {}) {
@@ -336,8 +427,9 @@ async function lookupDeezerCjkBridge(query, { ctx = null, env = null, edgeCacheE
         const isrc = String(ja?.isrc || "").trim();
         if (!jaTitle || !jaArtist) continue;
         if (isrc && !EAST_ASIAN_ISRC_RE.test(isrc)) continue;
-        if (BRIDGE_FORBIDDEN_PUNCT_RE.test(jaTitle)) continue;
         if (!wantsVariant && PENALTY_TAG_REGEXES.some((re) => re.test(jaTitle))) continue;
+        const cleanJaTitle = stripFeatSuffix(jaTitle);
+        if (!cleanJaTitle || BRIDGE_FORBIDDEN_PUNCT_RE.test(cleanJaTitle)) continue;
 
         const en = enById.get(String(ja.id));
         const enTitle = String(en?.title || "").trim();
@@ -347,20 +439,48 @@ async function lookupDeezerCjkBridge(query, { ctx = null, env = null, edgeCacheE
           continue;
         }
 
-        if (CJK_CHAR_RE.test(jaTitle) && !LATIN_CHAR_RE.test(jaTitle)) {
-          const cjkCore = normalizeCjkCore(jaTitle);
+        if (CJK_CHAR_RE.test(cleanJaTitle) && !LATIN_CHAR_RE.test(cleanJaTitle)) {
+          const cjkCore = normalizeCjkCore(cleanJaTitle);
           if (!cjkCore) continue;
 
           if (enTitle && LATIN_CHAR_RE.test(enTitle)) {
-            const candidateLatin = CJK_CHAR_RE.test(enTitle) ? extractBilingualTitle(enTitle, enArtist || jaArtist)?.latin || "" : enTitle;
-            if (candidateLatin && matchesLatinTitleTokens(candidateLatin, normQ, qTokens, enArtist || jaArtist)) {
+            const matchArtist = enArtist || jaArtist;
+            const candidateLatin = CJK_CHAR_RE.test(enTitle)
+              ? extractBilingualTitle(enTitle, matchArtist)?.latin || ""
+              : stripFeatSuffix(enTitle);
+            if (candidateLatin && matchesLatinTitleTokens(candidateLatin, normQ, qTokens, matchArtist)) {
+              const qTitleOnly = !CJK_CHAR_RE.test(matchArtist) ? stripArtistFromQuery(query, matchArtist) : "";
+              const candNorm = normalizeText(candidateLatin);
+              const resolvedLatin =
+                qTitleOnly &&
+                candNorm !== qTitleOnly &&
+                foldRomajiLongVowels(candNorm.replace(/\s+/g, "")) ===
+                  foldRomajiLongVowels(qTitleOnly.replace(/\s+/g, ""))
+                  ? qTitleOnly
+                  : candidateLatin;
               return {
-                cjk: jaTitle,
-                latin: candidateLatin,
+                cjk: cleanJaTitle,
+                latin: resolvedLatin,
                 cjkCore,
                 artist: jaArtist,
                 bridgeArtist: !CJK_CHAR_RE.test(jaArtist) ? jaArtist : enArtist || jaArtist,
               };
+            }
+            if (idx === 0 && !CJK_CHAR_RE.test(matchArtist)) {
+              const stripped = stripArtistFromQuery(query, matchArtist);
+              if (
+                stripped &&
+                LATIN_CHAR_RE.test(stripped) &&
+                !CJK_CHAR_RE.test(stripped) &&
+                !hasCleanLatinMatchForArtist(enRows, (r) => r?.title, (r) => r?.artist?.name, matchArtist, tokenize(stripped), wantsVariant) &&
+                !hasCleanLatinMatchForArtist(jaRows, (r) => r?.title, (r) => r?.artist?.name, matchArtist, tokenize(stripped), wantsVariant) &&
+                !isArtistDiscographyDump(jaRows, ja, idx, cjkCore, (r) => r?.title, (r) => r?.artist?.name)
+              ) {
+                const corroborated = findCorroboratedLatinTitle(jaRows, enById, cjkCore, normQ, qTokens, matchArtist);
+                if (corroborated) {
+                  return { cjk: cleanJaTitle, latin: corroborated, cjkCore, artist: jaArtist, bridgeArtist: matchArtist };
+                }
+              }
             }
             continue;
           }
@@ -372,9 +492,10 @@ async function lookupDeezerCjkBridge(query, { ctx = null, env = null, edgeCacheE
               LATIN_CHAR_RE.test(stripped) &&
               !CJK_CHAR_RE.test(stripped) &&
               !hasCleanLatinMatchForArtist(enRows, (r) => r?.title, (r) => r?.artist?.name, jaArtist, tokenize(stripped), wantsVariant) &&
-              !hasCleanLatinMatchForArtist(jaRows, (r) => r?.title, (r) => r?.artist?.name, jaArtist, tokenize(stripped), wantsVariant)
+              !hasCleanLatinMatchForArtist(jaRows, (r) => r?.title, (r) => r?.artist?.name, jaArtist, tokenize(stripped), wantsVariant) &&
+              !isArtistDiscographyDump(jaRows, ja, idx, cjkCore, (r) => r?.title, (r) => r?.artist?.name)
             ) {
-              return { cjk: jaTitle, latin: stripped, cjkCore, artist: jaArtist, bridgeArtist: jaArtist };
+              return { cjk: cleanJaTitle, latin: stripped, cjkCore, artist: jaArtist, bridgeArtist: jaArtist };
             }
           }
           continue;
@@ -441,18 +562,25 @@ async function lookupJapaneseBilingualBridge(query, { ctx = null, env = null, ed
       const wantsVariant = PENALTY_TAG_REGEXES.some((re) => re.test(qLower));
       const qCompact = normQ.replace(/\s+/g, "");
       let picked = null;
+      let pickedIdx = -1;
       const artistCandidates = [];
-      for (const row of rows) {
+      for (let idx = 0; idx < rows.length; idx += 1) {
+        const row = rows[idx];
         const rawName = String(row?.trackName || "").trim();
         const rawArtist = String(row?.artistName || "").trim();
-        if (!rawName || !rawArtist || BRIDGE_FORBIDDEN_PUNCT_RE.test(rawName)) {
+        if (!rawName || !rawArtist) {
           continue;
         }
         if (!wantsVariant && PENALTY_TAG_REGEXES.some((re) => re.test(rawName))) {
           continue;
         }
-        if (!picked && CJK_CHAR_RE.test(rawName) && !LATIN_CHAR_RE.test(rawName)) {
+        const cleanName = stripFeatSuffix(rawName);
+        if (!cleanName || BRIDGE_FORBIDDEN_PUNCT_RE.test(cleanName)) {
+          continue;
+        }
+        if (!picked && CJK_CHAR_RE.test(cleanName) && !LATIN_CHAR_RE.test(cleanName)) {
           picked = row;
+          pickedIdx = idx;
           continue;
         }
         if (
@@ -474,13 +602,16 @@ async function lookupJapaneseBilingualBridge(query, { ctx = null, env = null, ed
       }
 
       if (picked) {
-        const jpTitle = String(picked.trackName).trim();
+        const jpTitle = stripFeatSuffix(picked.trackName);
         const jpArtist = String(picked.artistName).trim();
         const cjkCore = normalizeCjkCore(jpTitle);
         if (cjkCore) {
           const stripped = !CJK_CHAR_RE.test(jpArtist) ? stripArtistFromQuery(query, jpArtist) : "";
           if (stripped && LATIN_CHAR_RE.test(stripped) && !CJK_CHAR_RE.test(stripped)) {
-            if (!hasCleanLatinMatchForArtist(rows, (r) => r?.trackName, (r) => r?.artistName, jpArtist, tokenize(stripped), wantsVariant)) {
+            if (
+              !hasCleanLatinMatchForArtist(rows, (r) => r?.trackName, (r) => r?.artistName, jpArtist, tokenize(stripped), wantsVariant) &&
+              !isArtistDiscographyDump(rows, picked, pickedIdx, cjkCore, (r) => r?.trackName, (r) => r?.artistName)
+            ) {
               return { cjk: jpTitle, latin: stripped, cjkCore, artist: jpArtist, bridgeArtist: jpArtist };
             }
           } else if (picked.trackId) {
@@ -493,18 +624,19 @@ async function lookupJapaneseBilingualBridge(query, { ctx = null, env = null, ed
             }
             const usRow = Array.isArray(usRes.data?.results) ? usRes.data.results[0] : null;
             const usTitle = String(usRow?.trackName || "").trim();
+            const cleanUsTitle = stripFeatSuffix(usTitle);
             const usArtist = String(usRow?.artistName || "").trim();
             if (
-              usTitle &&
+              cleanUsTitle &&
               usArtist &&
-              LATIN_CHAR_RE.test(usTitle) &&
-              !CJK_CHAR_RE.test(usTitle) &&
+              LATIN_CHAR_RE.test(cleanUsTitle) &&
+              !CJK_CHAR_RE.test(cleanUsTitle) &&
               (wantsVariant || !PENALTY_TAG_REGEXES.some((re) => re.test(usTitle))) &&
-              matchesLatinTitleTokens(usTitle, normQ, qTokens, usArtist)
+              matchesLatinTitleTokens(cleanUsTitle, normQ, qTokens, usArtist)
             ) {
               return {
                 cjk: jpTitle,
-                latin: usTitle,
+                latin: cleanUsTitle,
                 cjkCore,
                 artist: jpArtist,
                 bridgeArtist: !CJK_CHAR_RE.test(jpArtist) ? jpArtist : usArtist,
@@ -564,7 +696,7 @@ export async function lookupCrossScriptBridge(query, opts) {
   }
   return new Promise((resolve) => {
     let pending = 2;
-    let allFailed = true;
+    let anyFailed = false;
     let settled = false;
     const onResult = (res) => {
       if (settled) return;
@@ -573,11 +705,11 @@ export async function lookupCrossScriptBridge(query, opts) {
         resolve({ bridge: res.bridge, failed: false });
         return;
       }
-      if (!res?.failed) allFailed = false;
+      if (res?.failed) anyFailed = true;
       pending -= 1;
       if (pending <= 0) {
         settled = true;
-        resolve({ bridge: null, failed: allFailed });
+        resolve({ bridge: null, failed: anyFailed });
       }
     };
     deezerP.then(onResult, () => onResult({ bridge: null, failed: true }));

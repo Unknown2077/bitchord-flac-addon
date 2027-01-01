@@ -42,6 +42,7 @@ import worker, {
   stripLeakedPackagingWords,
   stripPackagingAsides,
 } from "../src/index.js";
+import { extractCatalogCjkBridge } from "../src/bridge.js";
 import { buildFlacHeader } from "./helpers.js";
 
 test("bilingual CJK-Latin titles bridge katakana prolonged marks and query Asian catalogs in CJK", async () => {
@@ -185,7 +186,7 @@ test("bilingual CJK-Latin titles bridge katakana prolonged marks and query Asian
     assert.equal(qOnlyBody.tracks[0].artist, "Demo Synth");
     assert.equal(qOnlyBody.tracks[0].duration, 225);
 
-    // E2E q-only client when iTunes JP returns 403/rate-limited: extracts CJK bridge directly from Kuwo's #1 hit!
+    // E2E q-only client: metadata bridge runs first and Kuwo's #1 hit rescues when iTunes JP returns 403/rate-limited!
     let itunesHitOnKuwoBridge = false;
     globalThis.fetch = async (url) => {
       const u = String(url);
@@ -232,7 +233,7 @@ test("bilingual CJK-Latin titles bridge katakana prolonged marks and query Asian
     );
     assert.equal(kwBridgeRes.status, 200);
     const kwBridgeBody = await kwBridgeRes.json();
-    assert.equal(itunesHitOnKuwoBridge, false);
+    assert.equal(itunesHitOnKuwoBridge, true);
     assert.equal(kwBridgeBody.tracks[0].title, "エコーテーマ - echo theme");
     assert.equal(kwBridgeBody.tracks[0].artist, "Demo Synth");
     assert.equal(kwBridgeBody.tracks[0].duration, 225);
@@ -1480,6 +1481,805 @@ test("cross-script CJK artist bridge on Latin titles and acoustic/remix soft pen
     );
     const retry2Body = await retry2.json();
     assert.equal(retry2Body.tracks[0].artist, "XY from Kasou Dan");
+  } finally {
+    globalThis.fetch = origFetch;
+    resetSourceMetrics();
+  }
+});
+
+test("extractCatalogCjkBridge and iTunes JP bridge reject artist-discography dumps and non-#1 skips", async () => {
+  resetSourceMetrics();
+
+  // Kugou-style artist-only popularity dump must never become a bridge candidate.
+  assert.equal(
+    extractCatalogCjkBridge(
+      [
+        { title: "群青", artist: "YOASOBI", duration: 248, _source: "kg" },
+        { title: "夜に駆ける", artist: "YOASOBI", duration: 261, _source: "kg" },
+        { title: "たぶん", artist: "YOASOBI", duration: 258, _source: "kg" },
+        { title: "アイドル", artist: "YOASOBI", duration: 213, _source: "kg" },
+      ],
+      "Yoru ni Kakeru YOASOBI",
+    ),
+    null,
+  );
+  // Mixed CJK+Latin artist dump must also be rejected, while a single English sibling stays allowed.
+  assert.equal(
+    extractCatalogCjkBridge(
+      [
+        { title: "群青", artist: "YOASOBI", duration: 248, _source: "kg" },
+        { title: "UNDEAD", artist: "YOASOBI", duration: 183, _source: "kg" },
+        { title: "IDOL", artist: "YOASOBI", duration: 213, _source: "kg" },
+      ],
+      "Yoru ni Kakeru YOASOBI",
+    ),
+    null,
+  );
+  assert.equal(
+    extractCatalogCjkBridge(
+      [
+        { title: "夜に駆ける", artist: "YOASOBI", duration: 261, _source: "kg" },
+        { title: "Into The Night", artist: "YOASOBI", duration: 262, _source: "kg" },
+      ],
+      "Yoru ni Kakeru YOASOBI",
+    )?.cjk,
+    "夜に駆ける",
+  );
+
+  // Non-#1 pure-CJK hits by the same artist must not be picked past earlier unrelated tracks.
+  assert.equal(
+    extractCatalogCjkBridge(
+      [
+        { title: "Brave Shine", artist: "Aimer", duration: 234, _source: "kg" },
+        { title: "カタオモイ", artist: "Aimer", duration: 207, _source: "kg" },
+      ],
+      "Zankyou Sanka Aimer",
+    ),
+    null,
+  );
+  assert.equal(
+    extractCatalogCjkBridge(
+      [
+        { title: "すずめ (feat.十明)", artist: "RADWIMPS", duration: 238, _source: "kg" },
+        { title: "東京上空", artist: "RADWIMPS", duration: 254, _source: "kg" },
+      ],
+      "Suzume RADWIMPS",
+    ),
+    null,
+  );
+
+  // Genuine #1 single-song hits (including same-song penalty variants and repeated #1 rows) stay valid.
+  assert.deepEqual(
+    extractCatalogCjkBridge(
+      [
+        { title: "エコーテーマ", artist: "Demo Synth", duration: 226, _source: "kw" },
+        { title: "エコーテーマ (Off Vocal)", artist: "Demo Synth", duration: 226, _source: "kw" },
+      ],
+      "echo theme demo synth",
+    ),
+    {
+      cjk: "エコーテーマ",
+      latin: "echo theme",
+      cjkCore: "エコテマ",
+      artist: "Demo Synth",
+      bridgeArtist: "Demo Synth",
+      seedDuration: 226,
+    },
+  );
+  assert.equal(
+    extractCatalogCjkBridge(
+      [{ title: "パルスライト", artist: "Demo Synth", duration: 210, _source: "kw" }],
+      "pulse light demo synth",
+    )?.cjk,
+    "パルスライト",
+  );
+  assert.equal(
+    extractCatalogCjkBridge(
+      [
+        { title: "炎", artist: "LiSA", duration: 274, _source: "kw" },
+        { title: "炎", artist: "LiSA", duration: 274, _source: "kw" },
+        { title: "紅蓮華", artist: "LiSA", duration: 238, _source: "kw" },
+      ],
+      "Homura LiSA",
+    )?.cjk,
+    "炎",
+  );
+
+  const origFetch = globalThis.fetch;
+  try {
+    // Fast iTunes JP artist dump must be rejected so slower Deezer's verified CJK title wins.
+    globalThis.fetch = async (url, opts = {}) => {
+      const u = String(url);
+      if (u.includes("itunes.apple.com/search")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              { trackId: 1001, trackName: "咲き誇れ", artistName: "DemoArtist" },
+              { trackId: 1002, trackName: "夜に駆ける", artistName: "DemoArtist" },
+              { trackId: 1003, trackName: "アイドル", artistName: "DemoArtist" },
+              { trackId: 1004, trackName: "群青", artistName: "DemoArtist" },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("api.deezer.com/search")) {
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        const isJa = String(opts.headers?.["accept-language"] || "").startsWith("ja");
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 2001,
+                isrc: "JPDM02602001",
+                title: isJa ? "怪物" : "Kaibutsu",
+                artist: { name: "DemoArtist" },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("music.163.com/api/cloudsearch/pc")) {
+        const s = new URL(u).searchParams.get("s") || "";
+        if (s.includes("怪物")) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              result: {
+                songCount: 1,
+                songs: [{ id: 880101, name: "怪物", ar: [{ name: "DemoArtist" }], al: { name: "怪物" }, dt: 206000 }],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            result: {
+              songCount: 1,
+              songs: [{ id: 880199, name: "咲き誇れ", ar: [{ name: "DemoArtist" }], al: { name: "Album" }, dt: 210000 }],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    };
+    const kaibutsuRes = await worker.fetch(
+      new Request(
+        `https://example.workers.dev/search?quality=auto&q=${encodeURIComponent("kaibutsu demoartist")}&title=${encodeURIComponent("kaibutsu")}&artist=${encodeURIComponent("demoartist")}`,
+      ),
+    );
+    assert.equal(kaibutsuRes.status, 200);
+    const kaibutsuBody = await kaibutsuRes.json();
+    assert.equal(kaibutsuBody.tracks[0].title, "怪物 - Kaibutsu");
+    assert.equal(kaibutsuBody.tracks[0].artist, "DemoArtist");
+    assert.equal(kaibutsuBody.tracks[0].duration, 206);
+
+    // iTunes JP non-#1 skip past a bracketed title must NOT fabricate a bridge to a different song.
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("itunes.apple.com/search")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              { trackId: 1011, trackName: "別曲 (Bonus Track)", artistName: "DemoBand" },
+              { trackId: 1012, trackName: "カナタハルカ", artistName: "DemoBand" },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("api.deezer.com/search")) {
+        return new Response(JSON.stringify({ data: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (u.includes("music.163.com/api/cloudsearch/pc")) {
+        const s = new URL(u).searchParams.get("s") || "";
+        if (s.includes("カナタハルカ")) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              result: {
+                songCount: 1,
+                songs: [{ id: 880201, name: "カナタハルカ", ar: [{ name: "DemoBand" }], al: { name: "OST" }, dt: 355000 }],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            result: {
+              songCount: 1,
+              songs: [{ id: 880299, name: "Unrelated Track", ar: [{ name: "Other" }], al: { name: "Other" }, dt: 200000 }],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    };
+    const suzumeRes = await worker.fetch(
+      new Request(
+        `https://example.workers.dev/search?quality=auto&q=${encodeURIComponent("suzume demoband")}&title=${encodeURIComponent("suzume")}&artist=${encodeURIComponent("demoband")}`,
+      ),
+    );
+    assert.equal(suzumeRes.status, 200);
+    const suzumeBody = await suzumeRes.json();
+    assert.equal(
+      suzumeBody.tracks.some((t) => String(t.title || "").includes("カナタハルカ")),
+      false,
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    resetSourceMetrics();
+  }
+});
+
+test("metadata cross-script bridge takes priority over catalog heuristics (Yoru ni Kakeru regression)", async () => {
+  resetSourceMetrics();
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url, opts = {}) => {
+      const u = String(url);
+      if (u.includes("api.deezer.com/search")) {
+        const isJa = String(opts.headers?.["accept-language"] || "").startsWith("ja");
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 824731152,
+                isrc: "JPP301900716",
+                title: isJa ? "夜に駆ける" : "夜に駆ける",
+                artist: { name: "YOASOBI" },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("itunes.apple.com/search")) {
+        return new Response(
+          JSON.stringify({
+            results: [{ trackId: 1542182776, trackName: "夜に駆ける", artistName: "YOASOBI" }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("music.163.com/api/cloudsearch/pc")) {
+        const s = new URL(u).searchParams.get("s") || "";
+        if (s.includes("夜に駆ける")) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              result: {
+                songCount: 1,
+                songs: [{ id: 1409311773, name: "夜に駆ける", ar: [{ name: "YOASOBI" }], al: { name: "夜に駆ける" }, dt: 261000 }],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            result: {
+              songCount: 3,
+              songs: [
+                { id: 1500151580, name: "UNDEAD", ar: [{ name: "YOASOBI" }], al: { name: "UNDEAD" }, dt: 183000 },
+                { id: 1500151581, name: "群青", ar: [{ name: "YOASOBI" }], al: { name: "群青" }, dt: 248000 },
+                { id: 1500151582, name: "Yoru ni Kakeru", ar: [{ name: "Rainych" }], al: { name: "Cover" }, dt: 275000 },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("search.kuwo.cn/r.s")) {
+        const q = new URL(u).searchParams.get("all") || "";
+        if (q.includes("夜に駆ける")) {
+          return new Response(
+            "{'abslist':[{'DC_TARGETID':'83759543','NAME':'夜に駆ける','SONGNAME':'夜に駆ける','ARTIST':'YOASOBI','ALBUM':'夜に駆ける','DURATION':'261','FORMATS':'ALFLAC','MINFO':'format:flac,size:30.0Mb'}]}",
+            { status: 200, headers: { "content-type": "text/plain" } },
+          );
+        }
+        return new Response(
+          "{'abslist':[{'DC_TARGETID':'148028809','NAME':'Racing into the Night Yoru Ni Kakeru-From \\'Yoasobi\\'','SONGNAME':'Racing into the Night Yoru Ni Kakeru-From \\'Yoasobi\\'','ARTIST':'Rap AR Anime','ALBUM':'Anime','DURATION':'262','FORMATS':'ALFLAC','MINFO':'format:flac,size:28.0Mb'}]}",
+          { status: 200, headers: { "content-type": "text/plain" } },
+        );
+      }
+      if (u.includes("mobiles.kugou.com/api/v3/search/song")) {
+        const q = new URL(u).searchParams.get("keyword") || "";
+        if (q.includes("夜に駆ける")) {
+          return new Response(
+            JSON.stringify({
+              status: 1,
+              data: {
+                info: [
+                  {
+                    hash: "aa11223344556677889900aabbccddee",
+                    sqhash: "bb11223344556677889900aabbccddee",
+                    sqfilesize: 30_000_000,
+                    duration: 261,
+                    songname: "夜に駆ける",
+                    singername: "YOASOBI",
+                    album_name: "夜に駆ける",
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            status: 1,
+            data: {
+              info: [
+                { hash: "1100", sqhash: "1101", sqfilesize: 28_000_000, duration: 248, songname: "群青", singername: "YOASOBI", album_name: "群青" },
+                { hash: "1200", sqhash: "1201", sqfilesize: 30_000_000, duration: 261, songname: "夜に駆ける", singername: "YOASOBI", album_name: "夜に駆ける" },
+                { hash: "1300", sqhash: "1301", sqfilesize: 29_000_000, duration: 258, songname: "たぶん", singername: "YOASOBI", album_name: "たぶん" },
+                { hash: "1400", sqhash: "1401", sqfilesize: 24_000_000, duration: 213, songname: "アイドル", singername: "YOASOBI", album_name: "アイドル" },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    for (const reqUrl of [
+      `https://example.workers.dev/search?quality=auto&q=${encodeURIComponent("Yoru ni Kakeru YOASOBI")}&title=${encodeURIComponent("Yoru ni Kakeru")}&artist=${encodeURIComponent("YOASOBI")}`,
+      `https://example.workers.dev/search?quality=auto&q=${encodeURIComponent("Yoru ni Kakeru YOASOBI")}`,
+    ]) {
+      const res = await worker.fetch(new Request(reqUrl));
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.tracks[0].title, "夜に駆ける - yoru ni kakeru");
+      assert.equal(body.tracks[0].artist, "YOASOBI");
+      assert.equal(body.tracks[0].duration, 261);
+      assert.equal(
+        body.tracks.some((t) => String(t.title || "").includes("群青 - yoru ni kakeru")),
+        false,
+      );
+      const fbSources = decodeId(body.tracks[0].id).fb.map((f) => f.s);
+      assert.ok(fbSources.includes("kw"));
+      assert.ok(fbSources.includes("kg"));
+    }
+
+    // Even a single unrelated CJK #1 hit on Kuwo loses to Deezer's verified CJK title.
+    resetSourceMetrics();
+    globalThis.fetch = async (url, opts = {}) => {
+      const u = String(url);
+      if (u.includes("api.deezer.com/search")) {
+        const isJa = String(opts.headers?.["accept-language"] || "").startsWith("ja");
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 3024903811,
+                isrc: "JPU902402594",
+                title: isJa ? "オトノケ" : "Otonoke",
+                artist: { name: "Demo Duo" },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("search.kuwo.cn/r.s")) {
+        const q = new URL(u).searchParams.get("all") || "";
+        if (q.includes("オトノケ")) {
+          return new Response(
+            "{'abslist':[{'DC_TARGETID':'990002','NAME':'オトノケ','SONGNAME':'オトノケ','ARTIST':'Demo Duo','ALBUM':'オトノケ','DURATION':'186','FORMATS':'ALFLAC','MINFO':'format:flac,size:22.0Mb'}]}",
+            { status: 200, headers: { "content-type": "text/plain" } },
+          );
+        }
+        return new Response(
+          "{'abslist':[{'DC_TARGETID':'990001','NAME':'よふかしのうた','SONGNAME':'よふかしのうた','ARTIST':'Demo Duo','ALBUM':'Single','DURATION':'237','FORMATS':'ALFLAC','MINFO':'format:flac,size:27.0Mb'}]}",
+          { status: 200, headers: { "content-type": "text/plain" } },
+        );
+      }
+      if (u.includes("music.163.com/api/cloudsearch/pc")) {
+        const s = new URL(u).searchParams.get("s") || "";
+        if (s.includes("オトノケ")) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              result: {
+                songCount: 1,
+                songs: [{ id: 990003, name: "オトノケ", ar: [{ name: "Demo Duo" }], al: { name: "オトノケ" }, dt: 186000 }],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ code: 200, result: { songCount: 0, songs: [] } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+    const otonokeRes = await worker.fetch(
+      new Request(
+        `https://example.workers.dev/search?quality=auto&q=${encodeURIComponent("otonoke demo duo")}&title=${encodeURIComponent("Otonoke")}&artist=${encodeURIComponent("Demo Duo")}`,
+      ),
+    );
+    assert.equal(otonokeRes.status, 200);
+    const otonokeBody = await otonokeRes.json();
+    assert.equal(otonokeBody.tracks[0].title, "オトノケ - Otonoke");
+    assert.equal(otonokeBody.tracks[0].artist, "Demo Duo");
+    assert.equal(otonokeBody.tracks[0].duration, 186);
+  } finally {
+    globalThis.fetch = origFetch;
+    resetSourceMetrics();
+  }
+});
+
+test("Deezer bridge handles romaji long-vowel folding and bilingual sibling corroboration", async () => {
+  resetSourceMetrics();
+  const origFetch = globalThis.fetch;
+  try {
+    // Case 1: Fused short-vowel Deezer EN ("Zankyosanka") matches queried "Zankyou Sanka" and preserves query spelling.
+    globalThis.fetch = async (url, opts = {}) => {
+      const u = String(url);
+      if (u.includes("api.deezer.com/search")) {
+        const isJa = String(opts.headers?.["accept-language"] || "").startsWith("ja");
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 1562451422,
+                isrc: "JPU902104729",
+                title: isJa ? "残響散歌" : "Zankyosanka",
+                artist: { name: "DemoAimer" },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("music.163.com/api/cloudsearch/pc")) {
+        const s = new URL(u).searchParams.get("s") || "";
+        if (s.includes("残響散歌")) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              result: {
+                songCount: 1,
+                songs: [{ id: 881001, name: "残響散歌", ar: [{ name: "DemoAimer" }], al: { name: "残響散歌" }, dt: 184000 }],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ code: 200, result: { songCount: 0, songs: [] } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (u.includes("search.kuwo.cn/r.s")) {
+        const q = new URL(u).searchParams.get("all") || "";
+        if (q.includes("残響散歌")) {
+          return new Response(
+            "{'abslist':[{'DC_TARGETID':'881002','NAME':'残響散歌','SONGNAME':'残響散歌','ARTIST':'DemoAimer','ALBUM':'残響散歌','DURATION':'184','FORMATS':'ALFLAC','MINFO':'format:flac,size:21.0Mb'}]}",
+            { status: 200, headers: { "content-type": "text/plain" } },
+          );
+        }
+      }
+      if (u.includes("mobiles.kugou.com/api/v3/search/song")) {
+        const q = new URL(u).searchParams.get("keyword") || "";
+        if (q.includes("残響散歌")) {
+          return new Response(
+            JSON.stringify({
+              status: 1,
+              data: {
+                info: [
+                  {
+                    hash: "aa881003000000000000000000000000",
+                    sqhash: "bb881003000000000000000000000000",
+                    sqfilesize: 21_000_000,
+                    duration: 184,
+                    songname: "残響散歌",
+                    singername: "DemoAimer",
+                    album_name: "残響散歌",
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+      }
+      return new Response(null, { status: 404 });
+    };
+    const zankyouRes = await worker.fetch(
+      new Request(
+        `https://example.workers.dev/search?quality=auto&q=${encodeURIComponent("Zankyou Sanka DemoAimer")}&title=${encodeURIComponent("Zankyou Sanka")}&artist=${encodeURIComponent("DemoAimer")}`,
+      ),
+    );
+    assert.equal(zankyouRes.status, 200);
+    const zankyouBody = await zankyouRes.json();
+    assert.equal(zankyouBody.tracks[0].title, "残響散歌 - zankyou sanka");
+    assert.equal(zankyouBody.tracks[0].artist, "DemoAimer");
+    assert.equal(zankyouBody.tracks[0].duration, 184);
+
+    // Case 2: Translated Deezer EN ("Where Our Blue Is") corroborated by sibling row pairing 青のすみか <-> Ao no Sumika.
+    resetSourceMetrics();
+    globalThis.fetch = async (url, opts = {}) => {
+      const u = String(url);
+      if (u.includes("api.deezer.com/search")) {
+        const isJa = String(opts.headers?.["accept-language"] || "").startsWith("ja");
+        return new Response(
+          JSON.stringify({
+            data: isJa
+              ? [
+                  { id: 1, isrc: "JPU902302107", title: "青のすみか", artist: { name: "デモキタニ" } },
+                  { id: 2, isrc: "TCJPX2368357", title: "青のすみか (オルゴール) [Cover]", artist: { name: "Orgel" } },
+                ]
+              : [
+                  { id: 1, isrc: "JPU902302107", title: "Where Our Blue Is", artist: { name: "Demo Kitani" } },
+                  { id: 2, isrc: "TCJPX2368357", title: "Ao no Sumika (Orgel) [Cover]", artist: { name: "Orgel" } },
+                ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("music.163.com/api/cloudsearch/pc")) {
+        const s = new URL(u).searchParams.get("s") || "";
+        if (s.includes("青のすみか")) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              result: {
+                songCount: 1,
+                songs: [{ id: 882001, name: "青のすみか", ar: [{ name: "デモキタニ" }], al: { name: "青のすみか" }, dt: 196000 }],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ code: 200, result: { songCount: 0, songs: [] } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (u.includes("search.kuwo.cn/r.s")) {
+        const q = new URL(u).searchParams.get("all") || "";
+        if (q.includes("青のすみか")) {
+          return new Response(
+            "{'abslist':[{'DC_TARGETID':'882002','NAME':'青のすみか','SONGNAME':'青のすみか','ARTIST':'デモキタニ','ALBUM':'青のすみか','DURATION':'196','FORMATS':'ALFLAC','MINFO':'format:flac,size:23.0Mb'}]}",
+            { status: 200, headers: { "content-type": "text/plain" } },
+          );
+        }
+      }
+      return new Response(null, { status: 404 });
+    };
+    const aoRes = await worker.fetch(
+      new Request(
+        `https://example.workers.dev/search?quality=auto&q=${encodeURIComponent("Ao no Sumika Demo Kitani")}&title=${encodeURIComponent("Ao no Sumika")}&artist=${encodeURIComponent("Demo Kitani")}`,
+      ),
+    );
+    assert.equal(aoRes.status, 200);
+    const aoBody = await aoRes.json();
+    assert.equal(aoBody.tracks[0].title, "青のすみか - Ao no Sumika");
+    assert.equal(aoBody.tracks[0].artist, "Demo Kitani");
+    assert.equal(aoBody.tracks[0].duration, 196);
+    assert.ok(decodeId(aoBody.tracks[0].id).fb.map((f) => f.s).includes("kw"));
+
+    // Case 3: Negative guard — unrelated query must NOT match sibling corroboration.
+    const wrongRes = await worker.fetch(
+      new Request(
+        `https://example.workers.dev/search?quality=auto&q=${encodeURIComponent("wrong romaji demo kitani")}&title=${encodeURIComponent("wrong romaji")}&artist=${encodeURIComponent("demo kitani")}`,
+      ),
+    );
+    assert.equal(wrongRes.status, 200);
+    const wrongBody = await wrongRes.json();
+    assert.equal(
+      wrongBody.tracks.some((t) => String(t.title || "").startsWith("青のすみか -")),
+      false,
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    resetSourceMetrics();
+  }
+});
+
+test("CJK bridge strips featuring asides across metadata and Wave 2 catalogs (Suzume regression)", async () => {
+  resetSourceMetrics();
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url, opts = {}) => {
+      const u = String(url);
+      if (u.includes("api.deezer.com/search")) {
+        const isJa = String(opts.headers?.["accept-language"] || "").startsWith("ja");
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 1933935907,
+                isrc: "JPV972200075",
+                title: isJa ? "すずめ (feat. 十明)" : "Suzume (feat. Toaka)",
+                artist: { name: "DemoRAD" },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("music.163.com/api/cloudsearch/pc")) {
+        const s = new URL(u).searchParams.get("s") || "";
+        if (s.includes("すずめ")) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              result: {
+                songCount: 2,
+                songs: [
+                  { id: 883001, name: "すずめ feat.十明", ar: [{ name: "DemoRAD" }, { name: "十明" }], al: { name: "OST" }, dt: 236000 },
+                  { id: 883002, name: "すずめの涙", ar: [{ name: "DemoRAD" }], al: { name: "OST" }, dt: 276000 },
+                ],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ code: 200, result: { songCount: 0, songs: [] } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (u.includes("search.kuwo.cn/r.s")) {
+        const q = new URL(u).searchParams.get("all") || "";
+        if (q.includes("すずめ")) {
+          return new Response(
+            "{'abslist':[{'DC_TARGETID':'883003','NAME':'すずめ feat.十明','SONGNAME':'すずめ feat.十明','ARTIST':'DemoRAD, 十明','ALBUM':'OST','DURATION':'238','FORMATS':'ALFLAC','MINFO':'format:flac,size:28.0Mb'},{'DC_TARGETID':'883004','NAME':'すずめ (Live Tour)','SONGNAME':'すずめ (Live Tour)','ARTIST':'DemoRAD','ALBUM':'Live','DURATION':'276','FORMATS':'ALFLAC','MINFO':'format:flac,size:31.0Mb'}]}",
+            { status: 200, headers: { "content-type": "text/plain" } },
+          );
+        }
+      }
+      if (u.includes("mobiles.kugou.com/api/v3/search/song")) {
+        const q = new URL(u).searchParams.get("keyword") || "";
+        if (q.includes("すずめ")) {
+          return new Response(
+            JSON.stringify({
+              status: 1,
+              data: {
+                info: [
+                  {
+                    hash: "aa883005000000000000000000000000",
+                    sqhash: "bb883005000000000000000000000000",
+                    sqfilesize: 28_000_000,
+                    duration: 238,
+                    songname: "すずめ (feat.十明)",
+                    singername: "DemoRAD, 十明",
+                    album_name: "OST",
+                  },
+                  {
+                    hash: "aa883006000000000000000000000000",
+                    sqhash: "bb883006000000000000000000000000",
+                    sqfilesize: 28_000_000,
+                    duration: 240,
+                    songname: "すずめ (feat.十明) (网友改编)",
+                    singername: "DemoRAD, 十明",
+                    album_name: "Cover",
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+      }
+      return new Response(null, { status: 404 });
+    };
+    const res = await worker.fetch(
+      new Request(
+        `https://example.workers.dev/search?quality=auto&q=${encodeURIComponent("Suzume DemoRAD")}&title=${encodeURIComponent("Suzume")}&artist=${encodeURIComponent("DemoRAD")}`,
+      ),
+    );
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.tracks[0].title, "すずめ - Suzume");
+    assert.equal(body.tracks[0].artist, "DemoRAD, 十明");
+    const fbSources = decodeId(body.tracks[0].id).fb.map((f) => f.s);
+    assert.ok(fbSources.includes("kw"));
+    assert.ok(fbSources.includes("kg"));
+    assert.equal(
+      body.tracks.some((t) => String(t.title || "").includes("网友改编") && String(t.title || "").includes("Suzume")),
+      false,
+    );
+    assert.equal(
+      body.tracks.some((t) => String(t.title || "").includes("すずめの涙") && String(t.title || "").includes("Suzume")),
+      false,
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    resetSourceMetrics();
+  }
+});
+
+test("partial Deezer failure with iTunes dump skips search caching until Deezer recovers", async () => {
+  resetSourceMetrics();
+  const origFetch = globalThis.fetch;
+  let attempt = 1;
+  try {
+    globalThis.fetch = async (url, opts = {}) => {
+      const u = String(url);
+      if (u.includes("api.deezer.com/search")) {
+        if (attempt === 1) return new Response(null, { status: 503 });
+        const isJa = String(opts.headers?.["accept-language"] || "").startsWith("ja");
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 7001,
+                isrc: "JPDM02607001",
+                title: isJa ? "蒼の夜" : "Blue Night",
+                artist: { name: "DemoPartial" },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("itunes.apple.com/search")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              { trackId: 7101, trackName: "別曲甲", artistName: "DemoPartial" },
+              { trackId: 7102, trackName: "別曲乙", artistName: "DemoPartial" },
+              { trackId: 7103, trackName: "蒼の夜", artistName: "DemoPartial" },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("music.163.com/api/cloudsearch/pc")) {
+        const s = new URL(u).searchParams.get("s") || "";
+        if (s.includes("蒼の夜")) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              result: {
+                songCount: 1,
+                songs: [{ id: 884001, name: "蒼の夜", ar: [{ name: "DemoPartial" }], al: { name: "蒼の夜" }, dt: 224000 }],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            result: {
+              songCount: 1,
+              songs: [{ id: 884099, name: "Blue Night (Piano Cover)", ar: [{ name: "Cover Pianist" }], al: { name: "Covers" }, dt: 200000 }],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    const reqUrl = `https://example.workers.dev/search?quality=auto&q=${encodeURIComponent("blue night demopartial")}`;
+    const first = await (await worker.fetch(new Request(reqUrl))).json();
+    assert.equal(first.tracks[0].artist, "Cover Pianist");
+
+    attempt = 2;
+    const second = await (await worker.fetch(new Request(reqUrl))).json();
+    assert.equal(second.tracks[0].title, "蒼の夜 - Blue Night");
+    assert.equal(second.tracks[0].artist, "DemoPartial");
+    assert.equal(second.tracks[0].duration, 224);
   } finally {
     globalThis.fetch = origFetch;
     resetSourceMetrics();

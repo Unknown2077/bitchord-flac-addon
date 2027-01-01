@@ -26,6 +26,7 @@ import {
   lookupCrossScriptBridge,
   matchesBridgedLatinTitle,
   matchesExactCjkArtist,
+  stripFeatSuffix,
 } from "./bridge.js";
 import { probeDirectTrack } from "./media.js";
 import { flushBenchmarkMetrics, getBenchmarkSnapshot, getSearchFailureSeq, isCircuitOpen } from "./metrics.js";
@@ -296,35 +297,30 @@ async function runCrossScriptBridgePass({
   let ranked = initialRanked;
   let topInitialRel = ranked.length ? relevanceScore(ranked[0], title, artist, effectiveQuery) : 0;
 
-  let jpBridge = extractCatalogCjkBridge(
-    [...settledKw.slice(0, 5), ...settledKg.slice(0, 5)],
-    effectiveQuery,
-  );
-  if (!jpBridge) {
-    const needKwWait = settledKw.length === 0;
-    const needKgWait = settledKg.length === 0;
-    const kwWaitPromise = needKwWait
-      ? summary.topDirectRel < 70 && isCircuitOpen("kw")
-        ? raceWithTimeout(safeList(() => searchKuwo(effectiveQuery, ctx, { ignoreCircuit: true, env })), 3200, [])
-        : fastCutoffUsed
-          ? raceWithTimeout(kwPromise, 3200, [])
-          : []
-      : settledKw;
-    const kgWaitPromise =
-      needKgWait && fastCutoffUsed ? raceWithTimeout(kgPromise, 2200, []) : settledKg;
-    const [fullKw, fullKg, metaRes] = await Promise.all([
-      kwWaitPromise,
-      kgWaitPromise,
-      lookupCrossScriptBridge(effectiveQuery, { ctx, env, edgeCacheEnabled }),
-    ]);
-    if (Array.isArray(fullKw) && fullKw.length) settledKw = fullKw;
-    if (Array.isArray(fullKg) && fullKg.length) settledKg = fullKg;
-    bridgeTransportFailed = Boolean(metaRes?.failed);
-    jpBridge =
-      extractCatalogCjkBridge([...settledKw.slice(0, 5), ...settledKg.slice(0, 5)], effectiveQuery) ||
-      metaRes?.bridge ||
-      null;
-  }
+  const needKwWait = settledKw.length === 0;
+  const needKgWait = settledKg.length === 0;
+  const kwWaitPromise = needKwWait
+    ? summary.topDirectRel < 70 && isCircuitOpen("kw")
+      ? raceWithTimeout(safeList(() => searchKuwo(effectiveQuery, ctx, { ignoreCircuit: true, env })), 3200, [])
+      : fastCutoffUsed
+        ? raceWithTimeout(kwPromise, 3200, [])
+        : []
+    : settledKw;
+  const kgWaitPromise =
+    needKgWait && fastCutoffUsed ? raceWithTimeout(kgPromise, 2200, []) : settledKg;
+  const [fullKw, fullKg, metaRes] = await Promise.all([
+    kwWaitPromise,
+    kgWaitPromise,
+    lookupCrossScriptBridge(effectiveQuery, { ctx, env, edgeCacheEnabled }),
+  ]);
+  if (Array.isArray(fullKw) && fullKw.length) settledKw = fullKw;
+  if (Array.isArray(fullKg) && fullKg.length) settledKg = fullKg;
+  bridgeTransportFailed = Boolean(metaRes?.failed);
+  let jpBridge =
+    metaRes?.bridge ||
+    extractCatalogCjkBridge(settledKw.slice(0, 5), effectiveQuery) ||
+    extractCatalogCjkBridge(settledKg.slice(0, 5), effectiveQuery) ||
+    null;
 
   if (settledKw.length > kw.length || settledKg.length > kg.length) {
     if (settledKw.length > kw.length) kw = settledKw;
@@ -387,7 +383,7 @@ async function runCrossScriptBridgePass({
               matchesExactCjkArtist(String(t.artist || "").trim(), jpBridge.artist) &&
               matchesBridgedLatinTitle(t.title, jpBridge.titleNorm),
           )
-        : rows.some((t) => normalizeCjkCore(t.title) === jpBridge.cjkCore);
+        : rows.some((t) => normalizeCjkCore(stripFeatSuffix(t.title)) === jpBridge.cjkCore);
     const settledKwHasHit = hasWave1Hit(settledKw);
     const settledKgHasHit = hasWave1Hit(settledKg);
     const settledGdWave1 = isArtistBridge && hasWave1Hit(gd) ? gd : [];
