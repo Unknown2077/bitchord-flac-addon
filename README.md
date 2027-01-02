@@ -162,11 +162,7 @@ All defaults are documented in [.dev.vars.example](.dev.vars.example).
 
 - **Using `*.workers.dev` (no custom domain):** Keep `ADDON_SECRET` enabled (default in the installer) and keep your manifest URL private inside BitChord. Because `*.workers.dev` uses a shared wildcard certificate, bots cannot discover your subdomain unless you share it.
 - **Using a Custom Domain (recommended for edge caching + WAF):** Attaching a custom domain publishes the hostname to public Certificate Transparency logs, so lock it at Cloudflare's edge (**`0` Worker invocations** for blocked traffic):
-  1. **Disable `workers.dev`** so bots cannot bypass your zone WAF:
-     ```bash
-     npx wrangler deploy --no-workers-dev
-     ```
-     *(Or set `"workers_dev": false` in `wrangler.jsonc`.)*
+  1. **Disable `workers.dev`** so bots cannot bypass your zone WAF by setting `"workers_dev": false` (and `"preview_urls": false`) in `wrangler.jsonc` before running `npx wrangler deploy`.
   2. **Add a Custom WAF Rule** (**Cloudflare Dashboard -> Security -> Security rules -> Create rule -> Custom rules -> Edit expression**, Action: **`Block`**), replacing `addon.example.com` and `YOUR_SECRET`:
      ```text
      http.host eq "addon.example.com" and http.request.method ne "OPTIONS" and not starts_with(http.request.uri.path, "/YOUR_SECRET/")

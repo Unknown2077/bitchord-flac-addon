@@ -1,7 +1,7 @@
 export const MANIFEST = {
   id: "dev.unknown2077.flac",
   name: "UNK77 Hi-Fi",
-  version: "1.2.4",
+  version: "1.2.5",
   resources: ["search", "stream"],
   allowDownloads: 1,
   settings: [
