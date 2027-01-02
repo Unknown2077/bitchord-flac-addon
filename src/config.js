@@ -62,7 +62,7 @@ export const MIRROR_FAIL_THRESHOLD = 2;
 export const MIRROR_COOLDOWN_MS = 90 * 1000;
 export const MIRROR_BROKEN_COOLDOWN_MS = 3 * 60 * 1000;
 export const MIRROR_RATE_LIMIT_MS = 30 * 1000;
-export const MIRROR_HEDGE_DELAY_MS = 450;
+export const MIRROR_HEDGE_DELAY_MS = 400;
 export const METRICS_PERSIST_THROTTLE_MS = 15 * 1000;
 
 export const ENDPOINT_BROKEN_MSG_RE =
@@ -77,7 +77,7 @@ export const MAX_EMBEDDED_FALLBACKS = 4;
 export const MAX_FALLBACK_DURATION_DRIFT_SEC = 3;
 export const MAX_VERIFIED_DURATION_DRIFT_SEC = 5;
 export const STREAM_TOTAL_BUDGET_MS = 22000;
-export const STREAM_SOURCE_HEDGE_DELAY_MS = 1400;
+export const STREAM_SOURCE_HEDGE_DELAY_MS = 950;
 export const DOLBY_ATMOS_WAIT_CAP_MS = 1400;
 export const AUDIO_VIVID_PATH_RE = /\/jd-audio-vivid\//i;
 export const MAX_KUWO_SEARCH_BYTES = 512 * 1024;

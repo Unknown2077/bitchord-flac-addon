@@ -4,7 +4,29 @@ const memoryCache = new Map();
 
 export function isEdgeCacheAvailable(hostname = "") {
   if (typeof caches === "undefined" || !caches.default) return false;
-  if (hostname && hostname.toLowerCase().endsWith(".workers.dev")) return false;
+  const raw = String(hostname || "").trim().toLowerCase();
+  if (!raw) return false;
+  const strippedPort = raw.startsWith("[")
+    ? raw.replace(/^\[([^\]]+)\](?::\d+)?$/, "$1")
+    : raw.indexOf(":") === raw.lastIndexOf(":")
+      ? raw.replace(/:\d+$/, "")
+      : raw;
+  const host = strippedPort.replace(/\.+$/, "");
+  if (
+    !host ||
+    host.endsWith(".workers.dev") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".localhost") ||
+    host === "localhost" ||
+    host === "0.0.0.0" ||
+    host.startsWith("127.") ||
+    host === "::" ||
+    host === "::1" ||
+    host === "::ffff:127.0.0.1" ||
+    /^::ffff:7f[0-9a-f]{2}:/i.test(host)
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -32,15 +54,19 @@ export function deleteL1(key) {
   memoryCache.delete(key);
 }
 
-function edgeCacheUrl(key) {
-  return `https://addon-cache.internal/${encodeURIComponent(key)}`;
+function edgeCacheUrl(key, ctx = null) {
+  const baseOrigin =
+    ctx && typeof ctx.edgeCacheOrigin === "string" && ctx.edgeCacheOrigin
+      ? ctx.edgeCacheOrigin.replace(/\/+$/, "")
+      : "https://addon-cache.internal";
+  return `${baseOrigin}/__addon_cache/${encodeURIComponent(key)}`;
 }
 
 export async function getEdgeCache(key, ctx = null) {
   if (typeof caches === "undefined" || !caches.default) return undefined;
   consumeSubrequest(ctx);
   try {
-    const res = await caches.default.match(edgeCacheUrl(key));
+    const res = await caches.default.match(edgeCacheUrl(key, ctx));
     if (!res) return undefined;
     return await res.json();
   } catch {
@@ -52,7 +78,7 @@ export function putEdgeCache(key, value, ttlMs, ctx) {
   if (typeof caches === "undefined" || !caches.default) return;
   consumeSubrequest(ctx);
   const maxAge = Math.max(1, Math.floor(ttlMs / 1000));
-  const req = edgeCacheUrl(key);
+  const req = edgeCacheUrl(key, ctx);
   const res = new Response(JSON.stringify(value), {
     headers: {
       "content-type": "application/json",
@@ -68,7 +94,7 @@ export function putEdgeCache(key, value, ttlMs, ctx) {
 export function deleteEdgeCache(key, ctx) {
   if (typeof caches === "undefined" || !caches.default) return;
   consumeSubrequest(ctx);
-  const del = caches.default.delete(edgeCacheUrl(key)).catch(() => {});
+  const del = caches.default.delete(edgeCacheUrl(key, ctx)).catch(() => {});
   if (ctx && typeof ctx.waitUntil === "function") {
     ctx.waitUntil(del);
   }

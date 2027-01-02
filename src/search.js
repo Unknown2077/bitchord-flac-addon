@@ -549,6 +549,7 @@ export async function handleSearch(url, env, ctx, edgeCacheEnabled) {
     TTL_SEARCH_STALE_MS,
     async () => {
       const failSeqBefore = getSearchFailureSeq();
+      const waveStart = Date.now();
       const gdPromise = cached(
         `gd:v2:${cjkKey}`,
         TTL_SEARCH_FRESH_MS,
@@ -580,8 +581,34 @@ export async function handleSearch(url, env, ctx, edgeCacheEnabled) {
 
       if (gd.length > 0) {
         fastCutoffUsed = true;
-        const kwGraceMs = !isCircuitOpen("kw") ? (preferFastCd ? 1600 : 2000) : SLOW_SOURCE_GRACE_MS;
-        const kgGraceMs = !isCircuitOpen("kg") ? (preferFastCd ? 1400 : 2000) : SLOW_SOURCE_GRACE_MS;
+        const waveElapsed = Math.max(0, Date.now() - waveStart);
+        const gdPreview = rankAll(gd, [], []);
+        const gdTopRel = gdPreview.length
+          ? relevanceScore(gdPreview[0], title, artist, effectiveQuery)
+          : 0;
+        const gdTopDur = Number(gdPreview[0]?.duration) || 0;
+        const gdStrong = gdTopRel >= 85 && !(gdTopDur > 0 && gdTopDur < 120);
+        const gdHasHiRes = !preferFastCd && gdStrong && gdPreview[0]?.audioQuality === "HI_RES_LOSSLESS";
+        const kwTargetMs = preferFastCd
+          ? gdStrong
+            ? 900
+            : 1200
+          : gdStrong && gdHasHiRes
+            ? 950
+            : gdStrong
+              ? 1250
+              : 1500;
+        const kgTargetMs = preferFastCd
+          ? gdStrong
+            ? 850
+            : 1150
+          : gdStrong && gdHasHiRes
+            ? 900
+            : gdStrong
+              ? 1150
+              : 1400;
+        const kwGraceMs = !isCircuitOpen("kw") ? Math.max(200, kwTargetMs - waveElapsed) : SLOW_SOURCE_GRACE_MS;
+        const kgGraceMs = !isCircuitOpen("kg") ? Math.max(200, kgTargetMs - waveElapsed) : SLOW_SOURCE_GRACE_MS;
         const [kwRace, kgRace] = await Promise.all([
           raceWithTimeout(kwPromise, kwGraceMs, TIMED_OUT),
           raceWithTimeout(kgPromise, kgGraceMs, TIMED_OUT),
@@ -730,5 +757,11 @@ export async function handleSearch(url, env, ctx, edgeCacheEnabled) {
     subrequests: ctx?.subrequests?.used ?? 0,
     ms: Date.now() - startedAt,
   });
-  return json({ tracks });
+  const responseCacheable =
+    tracks.length > 0 &&
+    !skipSearchCache &&
+    !didFastCutoff &&
+    !anySourceDegraded &&
+    !hadTransientSearchFailure;
+  return json({ tracks }, 200, responseCacheable ? "private, max-age=600" : "no-store");
 }

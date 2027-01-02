@@ -99,6 +99,13 @@ export {
   verifyBitChordAuth,
 };
 
+function normalizeHttpsCacheOrigin(urlObj) {
+  if (!urlObj || urlObj.protocol !== "https:") return "";
+  const host = String(urlObj.hostname || "").toLowerCase().replace(/\.+$/, "");
+  if (!host || !isEdgeCacheAvailable(host)) return "";
+  return `https://${host}${urlObj.port ? `:${urlObj.port}` : ""}`;
+}
+
 export function matchRoute(pathname) {
   const clean = pathname.replace(/\/+$/, "") || "/";
   if (clean === "/manifest.json" || clean.endsWith("/manifest.json")) {
@@ -179,14 +186,15 @@ export default {
       return json(manifestBody, 200, "public, max-age=300", { etag });
     }
 
-    const edgeCacheEnabled = isEdgeCacheAvailable(url.hostname);
+    const edgeCacheOrigin = normalizeHttpsCacheOrigin(url);
+    const edgeCacheEnabled = Boolean(edgeCacheOrigin);
     const rawCtx = ctx;
     const subrequests = { used: 0, limit: MAX_SUBREQUESTS_PER_INVOCATION };
     const inFlight = new Map();
     ctx =
       rawCtx && typeof rawCtx.waitUntil === "function"
-        ? { waitUntil: (promise) => rawCtx.waitUntil(promise), edgeCacheEnabled, subrequests, inFlight }
-        : { edgeCacheEnabled, subrequests, inFlight };
+        ? { waitUntil: (promise) => rawCtx.waitUntil(promise), edgeCacheEnabled, edgeCacheOrigin, subrequests, inFlight }
+        : { edgeCacheEnabled, edgeCacheOrigin, subrequests, inFlight };
     await hydrateSourceMetrics(edgeCacheEnabled, ctx);
 
     if (matched.route === "benchmark") {
@@ -216,13 +224,22 @@ export default {
   },
 
   async scheduled(_event, env, rawCtx) {
-    const edgeCacheEnabled = isEdgeCacheAvailable();
+    let edgeCacheOrigin = "";
+    const rawOrigin = env && typeof env.EDGE_CACHE_ORIGIN === "string" ? env.EDGE_CACHE_ORIGIN.trim() : "";
+    if (rawOrigin) {
+      try {
+        edgeCacheOrigin = normalizeHttpsCacheOrigin(new URL(rawOrigin));
+      } catch {
+        edgeCacheOrigin = "";
+      }
+    }
+    const edgeCacheEnabled = Boolean(edgeCacheOrigin);
     const subrequests = { used: 0, limit: MAX_SUBREQUESTS_PER_INVOCATION };
     const inFlight = new Map();
     const ctx =
       rawCtx && typeof rawCtx.waitUntil === "function"
-        ? { waitUntil: (promise) => rawCtx.waitUntil(promise), edgeCacheEnabled, subrequests, inFlight }
-        : { edgeCacheEnabled, subrequests, inFlight };
+        ? { waitUntil: (promise) => rawCtx.waitUntil(promise), edgeCacheEnabled, edgeCacheOrigin, subrequests, inFlight }
+        : { edgeCacheEnabled, edgeCacheOrigin, subrequests, inFlight };
     await hydrateSourceMetrics(edgeCacheEnabled, ctx);
     await runLiveBenchmark(ctx, env, edgeCacheEnabled);
   },

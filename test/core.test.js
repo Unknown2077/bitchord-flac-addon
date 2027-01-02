@@ -268,6 +268,99 @@ test("security guards, ID3v2 FLAC, ALAC MP4 tail, word-boundary live penalty, ci
   assert.equal(relevanceScore({ title: "Alive (Live at Studio)", artist: "Demo Band" }, "Alive", "Demo Band", "demo band alive"), 58);
 
   assert.equal(isEdgeCacheAvailable("my-addon.example.workers.dev"), false);
+  const prevCaches = globalThis.caches;
+  const cachedPutUrls = [];
+  globalThis.caches = {
+    default: {
+      match: async () => undefined,
+      put: async (req) => {
+        cachedPutUrls.push(String(req));
+      },
+      delete: async () => true,
+    },
+  };
+  try {
+    assert.equal(isEdgeCacheAvailable(""), false);
+    assert.equal(isEdgeCacheAvailable("127.0.0.2"), false);
+    assert.equal(isEdgeCacheAvailable("0.0.0.0"), false);
+    assert.equal(isEdgeCacheAvailable("::"), false);
+    assert.equal(isEdgeCacheAvailable("[::1]:8787"), false);
+    assert.equal(isEdgeCacheAvailable("::ffff:7f00:2"), false);
+    assert.equal(isEdgeCacheAvailable("addon.internal"), false);
+    assert.equal(isEdgeCacheAvailable("localhost"), false);
+    assert.equal(isEdgeCacheAvailable("addon.example.com"), true);
+    assert.equal(isEdgeCacheAvailable("addon.example.com."), true);
+    const origFetchCache = globalThis.fetch;
+    try {
+      globalThis.fetch = async (url) => {
+        if (String(url).includes("music.163.com/api/cloudsearch/pc")) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              result: { songs: [{ id: 777001, name: "Zone Cache Song", ar: [{ name: "Demo" }], dt: 200000 }] },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (String(url).includes("search.kuwo.cn/r.s")) {
+          return new Response(JSON.stringify({ abslist: [] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (String(url).includes("mobiles.kugou.com/api/v3/search/song")) {
+          return new Response(JSON.stringify({ status: 1, data: { info: [] } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(null, { status: 404 });
+      };
+      const bg = [];
+      const res = await worker.fetch(
+        new Request("https://addon.example.com./search?q=zone+cache+song&quality=lossless"),
+        {},
+        { waitUntil: (p) => bg.push(p) },
+      );
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get("cache-control"), "private, max-age=600");
+      await Promise.allSettled(bg);
+      assert.ok(cachedPutUrls.length > 0, "Expected Edge Cache puts on custom domain");
+      assert.ok(
+        cachedPutUrls.every((u) => u.startsWith("https://addon.example.com/__addon_cache/")),
+        `Expected cache keys scoped to https://addon.example.com/__addon_cache/, got ${cachedPutUrls.join(", ")}`,
+      );
+
+      // scheduled() must skip Edge Cache when EDGE_CACHE_ORIGIN is unset or non-HTTPS, and use normalized HTTPS origin when set.
+      const { deleteL1 } = await import("../src/cache.js");
+      cachedPutUrls.length = 0;
+      deleteL1("benchmark:active:v3");
+      const sBg1 = [];
+      await worker.scheduled({}, {}, { waitUntil: (p) => sBg1.push(p) });
+      await Promise.allSettled(sBg1);
+      assert.equal(cachedPutUrls.length, 0, "Expected scheduled() with unset EDGE_CACHE_ORIGIN to skip Edge Cache");
+
+      deleteL1("benchmark:active:v3");
+      const sBg2 = [];
+      await worker.scheduled({}, { EDGE_CACHE_ORIGIN: "http://addon.example.com" }, { waitUntil: (p) => sBg2.push(p) });
+      await Promise.allSettled(sBg2);
+      assert.equal(cachedPutUrls.length, 0, "Expected scheduled() with http:// origin to skip Edge Cache");
+
+      deleteL1("benchmark:active:v3");
+      const sBg3 = [];
+      await worker.scheduled({}, { EDGE_CACHE_ORIGIN: "https://addon.example.com." }, { waitUntil: (p) => sBg3.push(p) });
+      await Promise.allSettled(sBg3);
+      assert.ok(cachedPutUrls.length > 0, "Expected scheduled() with https:// EDGE_CACHE_ORIGIN to persist Edge Cache");
+      assert.ok(
+        cachedPutUrls.every((u) => u.startsWith("https://addon.example.com/__addon_cache/")),
+        `Expected scheduled() cache keys scoped to https://addon.example.com/__addon_cache/, got ${cachedPutUrls.join(", ")}`,
+      );
+    } finally {
+      globalThis.fetch = origFetchCache;
+    }
+  } finally {
+    globalThis.caches = prevCaches;
+  }
 
   recordSourceLatency("gd", 5000, false, 503, null, "stream");
   recordSourceLatency("gd", 5000, false, 503, null, "stream");

@@ -141,12 +141,17 @@ export async function resolveSingleStream(
     };
   };
 
+  const singleStart = Date.now();
   const probeTimeoutMs = src === "gd" ? (hasFallback ? 2000 : 2800) : hasFallback ? 2200 : 3200;
   const doc = await fetchDoc();
   if (signal?.aborted) return null;
   const first = await evaluateDoc(doc, probeTimeoutMs);
   const unverifiedProbeFallback = Boolean(first.result && first.result.rank === 3);
   if ((first.result && !unverifiedProbeFallback) || signal?.aborted) return first.result;
+
+  if (unverifiedProbeFallback && hasFallback && Date.now() - singleStart >= 2400) {
+    return first.result;
+  }
 
   // Recover from expired cached CDN URLs (refresh same mirror), unverified probe timeouts (try alternate mirror),
   // or fresh 30s VIP preview / disguised MP3 (exclude mirror).
@@ -162,7 +167,8 @@ export async function resolveSingleStream(
       : { excludeMirrors: [doc._mirror], bypassCache: true };
     const retryDoc = await fetchDoc(retryOpts);
     if (!signal?.aborted && retryDoc?.url && retryDoc.url !== doc.url) {
-      const second = await evaluateDoc(retryDoc, Math.min(probeTimeoutMs, 2200));
+      const retryProbeCap = unverifiedProbeFallback ? 1500 : 2200;
+      const second = await evaluateDoc(retryDoc, Math.min(probeTimeoutMs, retryProbeCap));
       if (second.result && (!first.result || second.result.rank < first.result.rank)) {
         setCachedDirectDoc(src, parsed.i, retryDoc, ctx, { preferFastCd, edgeCacheEnabled });
         return second.result;
@@ -330,7 +336,7 @@ export async function handleStream(url, id, env, ctx, edgeCacheEnabled) {
         if (early0?.rank === 1) return { candidate: early0, extra: { chainIdx: 0 } };
         if (early0) best = early0;
         startIdx = 1;
-      } else if (remainingSubrequests(ctx) >= 6 && streamDeadline - Date.now() >= 1200) {
+      } else if (remainingSubrequests(ctx) >= 10 && streamDeadline - Date.now() >= 1200) {
         const ctrl1 = makeLinkedController(parentSignal);
         const p1 = resolveSingleStream(ref1, {
           preferFastCd,

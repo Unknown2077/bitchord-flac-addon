@@ -513,3 +513,127 @@ test("Dynamic mirror self-healing: empty-200 redirect trips cooldown, rolling ca
     resetMirrorMetrics();
   }
 });
+
+test("Wall-clock /search cutoff returns fast on strong gd match while backfilling slow kw, and unverified retry caps slow fallback", async () => {
+  resetSourceMetrics();
+  resetMirrorMetrics();
+  const origFetch = globalThis.fetch;
+  try {
+    // 1. Strong gd match settles in ~450ms; slow kw takes 1800ms -> search returns under 1250ms, then waitUntil backfills kw.
+    let kwSearchCalls = 0;
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("music.163.com/api/cloudsearch/pc")) {
+        await new Promise((r) => setTimeout(r, 450));
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            result: {
+              songs: [{ id: 880101, name: "Fast Wallclock", ar: [{ name: "Star Artist" }], dt: 210000 }],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("search.kuwo.cn/r.s")) {
+        kwSearchCalls += 1;
+        await new Promise((r) => setTimeout(r, 1800));
+        return new Response(
+          JSON.stringify({
+            abslist: [
+              {
+                MUSICRID: "MUSIC_880201",
+                SONGNAME: "Fast Wallclock",
+                ARTIST: "Star Artist",
+                DURATION: "210",
+                FORMATS: "MP3128|FLAC",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("mobiles.kugou.com/api/v3/search/song")) {
+        await new Promise((r) => setTimeout(r, 400));
+        return new Response(JSON.stringify({ data: { info: [] } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    const bg = [];
+    const t0 = Date.now();
+    const res1 = await worker.fetch(
+      new Request("https://example.workers.dev/search?title=Fast%20Wallclock&artist=Star%20Artist&quality=lossless"),
+      {},
+      { waitUntil: (p) => bg.push(p) },
+    );
+    const elapsed1 = Date.now() - t0;
+    assert.equal(res1.status, 200);
+    assert.equal(res1.headers.get("cache-control"), "no-store");
+    const body1 = await res1.json();
+    assert.equal(body1.tracks.length, 1);
+    assert.ok(elapsed1 < 1300, `Expected wall-clock cutoff < 1300ms, got ${elapsed1}ms`);
+    await Promise.allSettled(bg);
+    assert.equal(kwSearchCalls, 1);
+
+    // Repeat search reads backfilled cache with kw fallback attached.
+    const res2 = await worker.fetch(
+      new Request("https://example.workers.dev/search?title=Fast%20Wallclock&artist=Star%20Artist&quality=lossless"),
+    );
+    assert.equal(res2.status, 200);
+    assert.equal(res2.headers.get("cache-control"), "private, max-age=600");
+    assert.equal(kwSearchCalls, 1, "Expected repeat search to hit backfilled cache");
+
+    // 2. Unverified FLAC with hasFallback=true skips 2nd mirror retry once >= 2400ms elapsed.
+    resetSourceMetrics();
+    resetMirrorMetrics();
+    let probeStarted = false;
+    let retriesAfterProbe = 0;
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes("yy.kxwa.top/lx/api/?source=kw&songmid=unv-slow-1")) {
+        await new Promise((r) => setTimeout(r, 260));
+        return new Response(
+          JSON.stringify({ code: 200, url: "https://car-lv.kuwo.cn/unv-slow.flac", br: 980 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u === "https://car-lv.kuwo.cn/unv-slow.flac") {
+        probeStarted = true;
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, 2500);
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true },
+          );
+        });
+        if (init?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+        return new Response(null, { status: 500 });
+      }
+      if (u.includes("musicapi.haitangw.net") || u.includes("music.haitangw.cc") || u.includes("yy1.zddyr.top") || u.includes("music.nxinxz.com")) {
+        if (probeStarted) retriesAfterProbe += 1;
+        return new Response(null, { status: 404 });
+      }
+      return new Response(null, { status: 404 });
+    };
+    const { resolveSingleStream } = await import("../src/stream.js");
+    const single = await resolveSingleStream(
+      { s: "kw", i: "unv-slow-1", d: 200 },
+      { preferFastCd: true, strictOnly: false, hasFallback: true, edgeCacheEnabled: false, ctx: {} },
+    );
+    assert.equal(single?.rank, 3);
+    assert.equal(probeStarted, true);
+    assert.equal(retriesAfterProbe, 0, "Expected unverified retry to be skipped after 2400ms when hasFallback=true");
+  } finally {
+    globalThis.fetch = origFetch;
+    resetSourceMetrics();
+    resetMirrorMetrics();
+  }
+});
